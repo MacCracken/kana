@@ -4,6 +4,104 @@ All notable changes to kana will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.1.1] — 2026-12-14
+
+P(-1) audit release: toolchain and dependency refresh, a correctness sweep, and kernel/solver performance work. Every public signature is unchanged. Several results change because the functions were wrong (see **Fixed**); input that used to be accepted and mis-handled is now rejected (see **Changed**).
+
+Each fix is pinned by a regression test, most of them against an independent reference: explicit index arithmetic for the gate kernels, a literal O(d⁴) RK4 integrator for Lindblad, closed forms for qubit fidelity, amplitude damping, e^(−iXt) and the DFT, and gates built as (A⊗B)·exp(i(x·XX+y·YY+z·ZZ))·(C⊗D) for KAK. A second, independent read-only review of the new numerical code (eigen-solver, SVD, kernels, ZYZ/KAK, Lindblad, fidelity, QASM) confirmed the math and found five edge cases in it (unitarity drift of e^(−iHt) at very large ‖Ht‖, an unbounded squaring count, Frobenius-norm overflow in the eigen-solver, a too-tight SVD stopping test, the ZYZ phase at exactly −π/2); all are fixed and tested below.
+
+### Changed
+
+- **MSRV raised to 1.100** (edition 2024 remains the latest edition). The toolchain is stable 1.100.1; CI's MSRV job and the release build run on 1.100.
+- Dependencies set to their latest releases: serde 1.0.230, thiserror 2.0.21, tracing 0.1.44, serde_json 1.0.157, rayon 1.12.0, tracing-subscriber 0.3.23, **reqwest 0.13.5** (`default-features = false, features = ["json", "rustls"]`, so native-tls/OpenSSL is no longer pulled in). Dev: criterion 0.8.2 (benches use `std::hint::black_box`).
+- `tokio` is no longer a dependency of the `ai` feature; kana never used it directly.
+- `hisab` 1.4.0 is built with `default-features = false, features = ["num"]`: the bridge only uses `num`, so `hisab-bridge` consumers no longer compile hisab's transforms, geometry and calculus modules.
+- Removed the redundant `package.homepage`, which cargo 1.100 lints because it equals `repository`.
+- **Validated deserialization.** `StateVector`, `Operator`, `DensityMatrix`, `NoiseChannel` and `Circuit` deserialize through `try_from` and run the same checks as their constructors, plus `num_qubits` consistency for states and target range/distinctness/arity for circuit gates. Before, JSON such as `{"amplitudes":[[1,0],[0,0]],"num_qubits":5}` deserialized and later gave wrong results or panicked. The serialized form is unchanged.
+- **Non-finite values are rejected** by `StateVector::new`, `Operator::new`, `DensityMatrix::new`, `SparseOperator::new` and `NoiseChannel::new`. `DensityMatrix::validate` also requires a real diagonal.
+- `Circuit::add_gate` rejects operators that are not 2×2 (they failed later, in `execute`). The gate name `"M"` is reserved for measurement markers in `add_gate`/`add_two_qubit_gate`/`add_three_qubit_gate`.
+- `Circuit::execute` and `execute_with_measurement` return an error for circuits with 0 or more than `MAX_QUBITS` qubits instead of panicking.
+- `Circuit::optimize` cancels two adjacent gates on the same targets when their **operator product is the identity**, whatever their names. Before, it cancelled any adjacent pair named H/X/Y/Z/CNOT/CZ/SWAP without looking at the matrices, so a mislabeled gate could be dropped. S·S†, CP(θ)·CP(−θ) and similar pairs now cancel. Fused names are built in linear time (they were re-allocated per fusion, quadratic in run length).
+- `Circuit::to_qasm` exports from the operator matrix instead of the gate name: `id`/`h`/`x`/`y`/`z`/`s`/`sdg`/`t`/`tdg`, `rx`/`ry`/`rz`/`u1` when the matrix has that form, otherwise `u3(θ,φ,λ)`; `cx`/`cz`/`swap`; any controlled-U (control on either target) as `cu1(φ)` or `cu3(θ,φ,λ)` plus a `u1` on the control that keeps U's global phase; `ccx`/`cswap`. A gate with no `qelib1.inc` equivalent short of synthesis is written as `// unsupported: …` and logged at `warn` (it was `// custom: …`).
+- `Circuit`'s `Display` pads each column to its widest label, so multi-character labels (`Rx`, `H+X`) no longer shift the rows out of alignment.
+- `zyz_decomposition` and `kak_decomposition` return `NotUnitary` for a non-unitary matrix (‖U†U − I‖ > 1e-8). The ZYZ global phase is now in (−π/2, π/2].
+- `StateVector::tensor_product` returns an error above `MAX_QUBITS` or when the allocation fails (it aborted on OOM).
+- `StateVector::measure_in_basis` is compiled only with the `operator` feature. It always needed `Operator`; `--no-default-features --features state` did not build.
+- `Hamiltonian::evolution_operator` (and `evolve_state`) computes e^(−iHt) from the eigen-decomposition of H when H is Hermitian, so it is unitary to rounding for any t (Z with t = 1e7 stays normalized to 1e-12). A non-Hermitian generator uses scaling and squaring and returns an error when ‖Ht‖₁ > 2⁶⁰.
+- `Hamiltonian::evolve_density` returns an error for `steps == 0` (it silently returned ρ), a non-finite time, a dissipator whose dimension differs from H's, or a negative/non-finite rate. Docs: `dt` is the total time, split into `steps` RK4 steps (the docs said Euler and "time step").
+- `parallel::apply_{single,two,three}_qubit_par` leave the state unchanged and log at `error!` for out-of-range or repeated targets or a wrong gate size, instead of panicking.
+- `SparseOperator::to_dense` sums duplicate `(row, col)` entries, consistent with `apply` and `multiply` (it kept the last one).
+- `SparseOperator::multiply` works in O(dim) memory (it built a dim² dense intermediate) and returns an error, instead of panicking, when even that cannot be allocated.
+- `DaimonConfig`'s `Debug` redacts `api_key`; a trailing `/` on the endpoint is ignored.
+- **Tracing.** The `tracing` dependency was declared but never used. Every error is now built by a `#[cold]` constructor in `error` that emits a `warn!` event (target `kana`). `execute_on`, `execute_on_with_measurement`, `optimize`, `to_qasm`, `kak_decomposition`, `hermitian_eigenvalues`, `state_fidelity`, `schmidt_decomposition`, `evolution_operator` and `evolve_density` carry `trace` spans.
+- CI: `actions/checkout` v7, `codecov-action` v7, `action-gh-release` v3; `cargo install --locked`; clippy on each feature set (`""`, `state`, `operator`, `entanglement`, `circuit`, `parallel`, `hisab-bridge`, `ai`, `logging` combinations); `cargo test --no-default-features`.
+- cargo-deny: `unused-allowed-license = "allow"`, so the allow-list no longer warns for licenses no current dependency uses.
+- Docs: ADR-003 rewritten for the new eigen-solver; architecture overview, threat model, dependency watch, testing guide and roadmap updated. The Y-basis change is H·S† (apply S†, then H); the docs said "S†H".
+
+### Fixed
+
+- **Grover's search panicked for n ≥ 4** data qubits. The multi-controlled-Z cascade used n − 2 ancillas but the circuit allocated n − 3. It now uses a Toffoli V-chain over n − 3 ancillas (returned to |0⟩), as documented. `grover(0, k)` with k > 0 panicked on an index underflow; it now returns an empty circuit.
+- **KAK analysis** (`kak_decomposition`). `cnot_count` came from a trace of UᵀU* in the computational basis, which is not a local invariant: SWAP reported 1 CNOT (needs 3), iSWAP 1 (needs 2), and 3 was never returned. `interaction` was `[x, 0, 0]` from the same trace. It now normalizes U to SU(4), takes the spectrum of m = U_Bᵀ U_B in the magic basis (Makhlin's invariants), and reports the canonical Weyl-chamber coefficients π/4 ≥ x ≥ y ≥ |z|. The CNOT count follows Shende, Bullock & Markov (2004): CNOT/CZ (π/4, 0, 0) → 1, iSWAP (π/4, π/4, 0) → 2, controlled-phase → 2, SWAP (π/4, π/4, π/4) → 3, √SWAP → 3.
+- **ZYZ decomposition** had a ±π branch ambiguity between the global phase arg(det U)/2 and the half-angle phases; e.g. e^(0.9πi)·I was reconstructed as −U. It now normalizes to SU(2) first, which has no branch to get wrong; 300 random unitaries reconstruct to 1e-12.
+- **`state_fidelity` for two mixed states** paired sorted eigenvalues, (Σ√(λᵢμᵢ))², which is an upper bound and ignores the eigenbases: diag(0.7, 0.3) vs diag(0.3, 0.7) gave 1.0 instead of 0.84. It now computes the Uhlmann fidelity (Tr √(√ρ σ √ρ))² exactly.
+- **`schmidt_decomposition` / `schmidt_rank` counted rounding noise.** Coefficients were √eig(ρ_A); a zero eigenvalue carries ~1e-17 of rounding, whose square root (~3e-9) passed the 1e-10 cutoff. Random product states reported Schmidt rank 2–4, and a 4×2 split could report rank 4 > min(d_A, d_B). Coefficients are now the singular values of the reshaped amplitude matrix (one-sided Jacobi), where zero stays at ~1e-16. The full (d_A·d_B)² density matrix is no longer built.
+- **`evolution_operator` diverged for ‖Ht‖ ≫ 1.** It summed 30 Taylor terms with no scaling: ‖Ht‖ = 100 gave a "unitary" off by 1e27. It now uses the eigen-decomposition for Hermitian H and scaling and squaring otherwise (see **Changed**). (The docs claimed Padé or eigendecomposition.)
+- **QASM export**: Rx/Ry with negative angles were exported with a positive angle (2·acos); `controlled_u(X)` was exported as `cu1(0)` (every "CU" was written as `cu1` of U₁₁'s phase); fused and custom single-qubit gates were written as comments, silently dropping them from the program; Rx/Ry/Rz of a deserialized circuit were exported with angle 0.
+- `StateVector::new` accepted NaN amplitudes: a NaN norm fails every comparison, so the normalization check passed. `NoiseChannel::new` and `DensityMatrix::validate` had the same hole.
+- `measure`, `sample` and `parallel::sample_par` could return an outcome with **zero probability** when the norm was slightly below 1 (the scan fell through to the last index). `measure_qubit` could pick a zero-probability bit at the rounding boundary and then fail. The random value is now scaled by the total probability and zero-probability outcomes are never selected.
+- `measure_in_basis` panicked for an out-of-range qubit (shift underflow before validation) and accepted a non-unitary basis gate, whose dagger is not its inverse.
+- `bloch_angles` returned θ = NaN for a state with |α| slightly above 1 (within the normalization tolerance), via acos. It now uses θ = 2·atan2(|β|, |α|) and keeps φ in [0, 2π). `bloch_vector` is computed directly from the amplitudes.
+- A dissipator whose dimension differs from H's was read with H's stride: silently wrong for a larger operator, an index panic for a smaller one.
+- `QuantumBuilder::cswap` returned its target handles exchanged, as if the swap always happened. The swap is conditional on the control, so the handles now stay on their wires (unchanged for the unconditional `swap`).
+- `StateVector::memory_bytes` overflowed (a panic in debug builds) for 60 or more qubits; it saturates at `usize::MAX`.
+- `estimate_pauli_expectations` overflowed when the two counts of a basis summed past `usize::MAX`; `vqe_ansatz` overflowed on huge parameter counts.
+- `scripts/bench-history.sh` exited with SIGPIPE (status 141) once the history held three runs: `grep … | head -1` under `pipefail`. The markdown summary was left stale. It now uses `grep -m1`.
+- The default build (without `parallel`) warned `unused variable: use_par`. `cargo clippy --all-features -D warnings` failed on 1.100 (`needless_late_init` in `kak_decomposition`).
+- Library code no longer uses `unwrap()`: `from_zyz`, the circuit builders (teleportation, superdense coding, Deutsch–Jozsa, Grover, QFT), `Display`, `trace_distance`, `partial_transpose_a`, `mutual_information`, `expectation_value` and `state_fidelity`.
+
+### Performance
+
+Criterion, `cargo bench --all-features`, 16 threads; first and last of the five runs in `bench-history.csv` (the 1.1.0 code with the new benchmarks added, and the finished 1.1.1). Full three-point table in `benchmarks.md`.
+
+| Benchmark | 1.1.0 | 1.1.1 | Speed-up |
+|---|---:|---:|---:|
+| `sample_par`, 18 qubits, 10 000 samples (CDF + binary search) | 84.55 ms | 1.02 ms | 82.79× |
+| `sample`, 10 qubits, 1 000 samples | 442.23 µs | 12.67 µs | 34.91× |
+| Lindblad, 3 qubits, 3 dissipators, 20 RK4 steps | 1.83 ms | 82.60 µs | 22.20× |
+| Lindblad, 2 qubits, 100 RK4 steps | 307.62 µs | 83.87 µs | 3.67× |
+| rayon 1-qubit gate on qubit 0, 18 qubits | 565.31 µs | 47.83 µs | 11.82× |
+| rayon 1-qubit gate on qubit 17, 18 qubits | 557.06 µs | 130.42 µs | 4.27× |
+| rayon 2-qubit gate, 18 qubits | 537.91 µs | 233.06 µs | 2.31× |
+| rayon 3-qubit gate, 18 qubits | 630.05 µs | 274.17 µs | 2.30× |
+| Hermitian eigenvalues, 16×16 | 38.61 µs | 3.37 µs | 11.44× |
+| Hermitian eigenvalues, 64×64 | 2.24 ms | 216.12 µs | 10.35× |
+| Schmidt decomposition, 10 qubits (32×32) | 1.17 ms | 133.40 µs | 8.79× |
+| QFT, 10 qubits | 1.38 ms | 186.57 µs | 7.42× |
+| H on all 16 qubits | 4.16 ms | 696.10 µs | 5.98× |
+| H layer + CNOT chain, 16 qubits | 7.40 ms | 1.67 ms | 4.43× |
+| H layer + Toffoli chain, 12 qubits | 872.74 µs | 237.86 µs | 3.67× |
+| e^(−iHt), 4×4 | 1.05 µs | 531.7 ns | 1.98× |
+| `bloch_vector` | 38.1 ns | 8.2 ns | 4.65× |
+| von Neumann entropy, 2×2 | 60.9 ns | 43.0 ns | 1.42× |
+| amplitude damping channel | 80.1 ns | 65.8 ns | 1.22× |
+| depolarizing channel | 144.4 ns | 123.6 ns | 1.17× |
+| QFT, 3 qubits | 200.1 ns | 182.2 ns | 1.10× |
+| `state_fidelity`, two 4×4 mixed states (now exact) | 720.9 ns | 1.58 µs | 0.46× |
+| `zyz_decomposition` (now checks unitarity) | 37.4 ns | 78.8 ns | 0.47× |
+| `kak_decomposition` (now computes the invariants) | 93.1 ns | 964.3 ns | 0.10× |
+
+The 41 benchmarks that predate this release (all under 300 ns, 1–3 qubits): 14 faster by more than 5%, 18 within ±5%, 9 slower by more than 5%. Two of those are run-to-run noise: `grover_2q` and `cnot_create` measured 210 ns and 258 ns, and 19.3 ns and 24.4 ns, in the last two runs with identical code. The other seven cost 2–8 ns each: `execute` of 1–2 qubit circuits carries ~3 ns more fixed cost, and `measure`/`sample` on a single qubit pay for the total-probability scan and the CDF that make large states 35–84× faster. Bell (52.8 vs 52.3 ns) and Toffoli (79.4 vs 79.3 ns) circuits are at parity. An A/B harness linking 1.1.0 and 1.1.1 into one binary measured mixed H/CNOT/Toffoli circuits of 6–16 qubits 1.22–1.29× faster on the sequential (non-rayon) path.
+
+Slower by design: `state_fidelity` for mixed states, `zyz_decomposition` and `kak_decomposition` now compute the correct result (and validate unitarity), which costs more than the approximations they replace.
+
+### Internal
+
+- New private module `kernels`, shared by `Circuit`, `measure_in_basis` and `parallel`. Single-qubit gates split the slice at the target bit into two lanes walked in lockstep, with no branch, bounds check or integer division (registers of ≤ 64 amplitudes use a direct index loop instead, which has no setup). Two- and three-qubit gates enumerate the 2ⁿ⁻ᵏ groups directly by inserting zero bits at the target positions: branch-free, no setup, gate matrix used in gate order. Lane splitting for 2/3-qubit gates is kept only for the rayon kernels when a target is a high qubit. An A/B harness linking 1.1.0 and 1.1.1 into one binary was used to choose between scan, lane and index-insertion kernels; index insertion was fastest at every size from 6 to 16 qubits, and within a few ns of 1.1.0 on 1–3 qubit circuits.
+- New private module `linalg`: complex matmul, A·B† accumulation, determinant, cyclic complex Jacobi eigen-solver with eigenvectors (entries scaled by the largest magnitude, so ‖A‖_F cannot overflow; non-finite input gives NaN eigenvalues; 1×1 and 2×2 eigenvalues in closed form), one-sided Jacobi SVD (stopping test cols·ε, as in Demmel–Veselić).
+- `StateVector::new` checks finiteness and normalization in one pass (a NaN or ∞ amplitude makes the norm non-finite). `NoiseChannel::apply` accumulates E·ρ·E† without materializing E†; `process_fidelity` is Σ|Tr Eₖ|²/d² directly instead of building the Choi matrix.
+- The dense gate-expansion fallback in `circuit` (≈250 lines) was removed: every gate is validated as 2×2, 4×4 or 8×8 on its 1, 2 or 3 targets, so it was unreachable.
+- Tests: 200 → 267 unit tests (plus 24 integration, 3 doc tests). 21 new scale benchmarks, 62 in total (circuits up to 18 qubits, 64×64 eigenvalues, mixed fidelity, 10-qubit Schmidt, Lindblad, expm, ZYZ/KAK, rayon kernels, 10k-sample `sample_par`).
+
 ## [1.1.0] — 2026-03-31
 
 ### Added

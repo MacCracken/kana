@@ -59,6 +59,17 @@ impl ClassicalBit {
 /// Gates consume and return [`Qubit`] handles, enforcing no-cloning
 /// via Rust's move semantics. Call [`build`](Self::build) with all
 /// qubits to produce an executable [`Circuit`].
+///
+/// Handles name wires: a handle keeps its wire through every gate except
+/// [`swap`](Self::swap), which exchanges the two handles so they follow the
+/// swapped states.
+///
+/// # Panics
+///
+/// Handles are only valid for the builder that created them. The gate methods
+/// panic if given a [`Qubit`] from another builder whose index is out of range
+/// for this one, and [`build`](Self::build) panics if the number of returned
+/// handles differs from the number allocated.
 pub struct QuantumBuilder {
     num_qubits: usize,
     circuit: Circuit,
@@ -187,11 +198,15 @@ impl QuantumBuilder {
     }
 
     /// Fredkin (CSWAP) gate.
+    ///
+    /// Returns the handles in the order given. Unlike [`swap`](Self::swap),
+    /// the handles are not exchanged: the swap is conditional on the control,
+    /// so no relabeling of wires is correct for every input state.
     pub fn cswap(&mut self, control: Qubit, a: Qubit, b: Qubit) -> (Qubit, Qubit, Qubit) {
         self.circuit
             .fredkin(control.index, a.index, b.index)
             .expect("qubit index valid by construction");
-        (control, b, a) // targets are swapped
+        (control, a, b)
     }
 
     /// Controlled-U gate with arbitrary single-qubit unitary.
@@ -220,6 +235,11 @@ impl QuantumBuilder {
     ///
     /// The const generic `N` must match the number of qubits allocated.
     /// Returning all qubits proves none were lost or duplicated.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N` differs from the number of qubits allocated by
+    /// [`new`](Self::new) (only possible with handles from another builder).
     #[must_use]
     pub fn build<const N: usize>(self, _qubits: [Qubit; N]) -> Circuit {
         assert_eq!(
@@ -321,4 +341,16 @@ mod tests {
     //   let (mut b, [q0]) = QuantumBuilder::new::<1>();
     //   let q0 = b.h(q0);
     //   let q0_again = b.h(q0); // ERROR: use of moved value
+
+    #[test]
+    fn test_cswap_keeps_handles_on_their_wires() {
+        // Control |0⟩ → no swap. The returned `a` must still be wire 1.
+        let (mut b, [c, a, t]) = QuantumBuilder::new::<3>();
+        let a = b.x(a); // |010⟩
+        let (c, a, t) = b.cswap(c, a, t);
+        let a = b.x(a); // undo: back to |000⟩ only if `a` is still wire 1
+        let circuit = b.build([c, a, t]);
+        let result = circuit.execute().unwrap();
+        assert!((result.probability(0).unwrap() - 1.0).abs() < NORM_TOLERANCE);
+    }
 }

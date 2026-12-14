@@ -29,21 +29,28 @@ assert!((c - 1.0).abs() < 1e-10); // maximally entangled
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `state` | Yes | State vectors, kets/bras, Hilbert spaces |
-| `operator` | Yes | Unitary operators, Pauli matrices, measurement |
-| `entanglement` | Yes | Bell states, density matrices, partial trace |
-| `circuit` | Yes | Quantum gates, circuit construction |
+| `state` | Yes | State vectors, measurement, sampling, Bloch sphere |
+| `operator` | Yes | Unitary operators, gates, ZYZ/KAK analysis, sparse operators |
+| `entanglement` | Yes | Density matrices, entanglement measures, noise channels, fidelity |
+| `circuit` | Yes | Circuits, algorithms (Grover, QFT, VQE), OpenQASM 2.0 export, safe builder |
+| `hisab-bridge` | No | Conversions to/from hisab `ComplexMatrix` |
+| `parallel` | No | Rayon kernels for large statevectors (≥ 10 qubits) |
 | `ai` | No | Daimon/hoosh AI integration |
 | `logging` | No | Structured logging via `KANA_LOG` |
+| `full` | No | All of the above |
 
 ## Architecture
 
 ```
 kana
-├── state         — StateVector, superposition, tensor products
-├── operator      — Operator, Pauli gates, Hadamard, apply
-├── entanglement  — DensityMatrix, Bell states, concurrence
-├── circuit       — Circuit, Gate, execution
+├── state         — StateVector, measurement, sampling, Bloch sphere
+├── operator      — Operator, gates, ZYZ/KAK, SparseOperator
+├── entanglement  — DensityMatrix, Bell states, measures, noise channels
+├── circuit       — Circuit, Gate, execution, optimization, QASM export
+├── safe          — QuantumBuilder (compile-time no-cloning)
+├── dynamics      — Hamiltonian, Schrödinger and Lindblad evolution
+├── bridge        — hisab interop (optional)
+├── parallel      — rayon kernels (optional)
 ├── error         — KanaError
 ├── ai            — DaimonClient (optional)
 └── logging       — Structured logging (optional)

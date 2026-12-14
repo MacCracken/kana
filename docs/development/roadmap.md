@@ -70,6 +70,15 @@
 - [x] Prelude module, Send+Sync assertions, full docs/ADRs/examples
 - [x] KanaError Clone, Serialize on NoiseChannel/Hamiltonian
 
+## V1.1.1 — P(-1) Audit ✓
+
+- [x] Toolchain 1.100 (MSRV), edition 2024, dependencies at latest; reqwest 0.13 (rustls), tokio dropped, hisab `num` only
+- [x] Correctness sweep: Grover n ≥ 4, KAK CNOT count/coefficients, ZYZ branch, exact mixed fidelity, Schmidt rank noise, QASM export, expm for large ‖Ht‖, Lindblad dissipator validation, measurement edge cases, Bloch NaN, cswap handles
+- [x] Validated deserialization for all core types; NaN/∞ rejected at every constructor
+- [x] Shared statevector kernels (`kernels`: lanes for 1q, zero-bit insertion for 2q/3q) and linear algebra (`linalg`); in-place rayon kernels
+- [x] `tracing`: traced error constructors, trace spans on expensive entry points
+- [x] Scale benchmarks (circuits to 18 qubits, eigen 64×64, dynamics, sampling)
+
 ## V2.0 — Advanced Compilation & Simulation
 
 - [ ] Mixed-state concurrence (Wootters formula)
@@ -77,7 +86,10 @@
 - [ ] Monte Carlo wave function trajectories
 - [ ] POVM / generalized measurement
 - [ ] Multi-qubit MLE tomography
-- [ ] Full KAK decomposition with local unitaries
+- [ ] Full KAK decomposition with local unitaries (1.1.1 computes exact Weyl coordinates and CNOT count, not A₁, A₂, B₁, B₂)
+- [ ] Synthesis of general 2-qubit unitaries for QASM export (today: `// unsupported` comment)
+- [ ] `QuantumBuilder` handles branded per builder (cross-builder misuse is a documented panic today)
+- [ ] Fallible (`Result`) variants of `parallel::apply_*_par`
 - [ ] Commutation analysis in optimizer
 - [ ] SIMD-optimized amplitude pair iteration
 - [ ] DAG-based circuit IR + pass manager (feature: `compile`)

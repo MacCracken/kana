@@ -77,8 +77,8 @@ pub fn state_from_complex(amplitudes: &[Complex]) -> Result<crate::state::StateV
 pub fn operator_to_matrix(op: &crate::operator::Operator) -> Result<ComplexMatrix> {
     let dim = op.dim();
     let data = to_complex_vec(op.elements());
-    ComplexMatrix::from_rows(dim, dim, data).map_err(|e| KanaError::InvalidParameter {
-        reason: format!("failed to convert operator to ComplexMatrix: {e}"),
+    ComplexMatrix::from_rows(dim, dim, data).map_err(|e| {
+        KanaError::invalid(format!("failed to convert operator to ComplexMatrix: {e}"))
     })
 }
 
@@ -86,10 +86,7 @@ pub fn operator_to_matrix(op: &crate::operator::Operator) -> Result<ComplexMatri
 #[cfg(feature = "operator")]
 pub fn operator_from_matrix(m: &ComplexMatrix) -> Result<crate::operator::Operator> {
     if m.rows() != m.cols() {
-        return Err(KanaError::DimensionMismatch {
-            expected: m.rows(),
-            got: m.cols(),
-        });
+        return Err(KanaError::dimension_mismatch(m.rows(), m.cols()));
     }
     let dim = m.rows();
     let mut elements = Vec::with_capacity(dim * dim);
@@ -112,25 +109,21 @@ pub fn density_to_matrix(dm: &crate::entanglement::DensityMatrix) -> Result<Comp
     let mut data = Vec::with_capacity(dim * dim);
     for i in 0..dim {
         for j in 0..dim {
-            let (re, im) = dm.element(i, j).ok_or(KanaError::InvalidParameter {
-                reason: "density matrix element out of bounds".into(),
-            })?;
+            let (re, im) = dm
+                .element(i, j)
+                .ok_or_else(|| KanaError::invalid("density matrix element out of bounds"))?;
             data.push(Complex::new(re, im));
         }
     }
-    ComplexMatrix::from_rows(dim, dim, data).map_err(|e| KanaError::InvalidParameter {
-        reason: format!("failed to convert density matrix: {e}"),
-    })
+    ComplexMatrix::from_rows(dim, dim, data)
+        .map_err(|e| KanaError::invalid(format!("failed to convert density matrix: {e}")))
 }
 
 /// Create a kana `DensityMatrix` from a hisab `ComplexMatrix`.
 #[cfg(feature = "entanglement")]
 pub fn density_from_matrix(m: &ComplexMatrix) -> Result<crate::entanglement::DensityMatrix> {
     if m.rows() != m.cols() {
-        return Err(KanaError::DimensionMismatch {
-            expected: m.rows(),
-            got: m.cols(),
-        });
+        return Err(KanaError::dimension_mismatch(m.rows(), m.cols()));
     }
     let dim = m.rows();
     let mut elements = Vec::with_capacity(dim * dim);
@@ -177,10 +170,8 @@ pub fn kronecker(
 #[cfg(feature = "entanglement")]
 pub fn eigenvalues_hermitian(dm: &crate::entanglement::DensityMatrix) -> Result<Vec<f64>> {
     let m = density_to_matrix(dm)?;
-    let decomp =
-        hisab::num::eigen_hermitian(&m, 1e-12, 1000).map_err(|e| KanaError::InvalidParameter {
-            reason: format!("eigendecomposition failed: {e}"),
-        })?;
+    let decomp = hisab::num::eigen_hermitian(&m, 1e-12, 1000)
+        .map_err(|e| KanaError::invalid(format!("eigendecomposition failed: {e}")))?;
     Ok(decomp.eigenvalues)
 }
 
@@ -190,9 +181,8 @@ pub fn eigenvalues_hermitian(dm: &crate::entanglement::DensityMatrix) -> Result<
 #[cfg(feature = "operator")]
 pub fn matrix_exp(op: &crate::operator::Operator) -> Result<crate::operator::Operator> {
     let m = operator_to_matrix(op)?;
-    let result = hisab::num::matrix_exp(&m).map_err(|e| KanaError::InvalidParameter {
-        reason: format!("matrix exponential failed: {e}"),
-    })?;
+    let result = hisab::num::matrix_exp(&m)
+        .map_err(|e| KanaError::invalid(format!("matrix exponential failed: {e}")))?;
     operator_from_matrix(&result)
 }
 
@@ -204,9 +194,8 @@ pub fn commutator(
 ) -> Result<crate::operator::Operator> {
     let ma = operator_to_matrix(a)?;
     let mb = operator_to_matrix(b)?;
-    let result = hisab::num::commutator(&ma, &mb).map_err(|e| KanaError::InvalidParameter {
-        reason: format!("commutator failed: {e}"),
-    })?;
+    let result = hisab::num::commutator(&ma, &mb)
+        .map_err(|e| KanaError::invalid(format!("commutator failed: {e}")))?;
     operator_from_matrix(&result)
 }
 
@@ -218,9 +207,8 @@ pub fn anticommutator(
 ) -> Result<crate::operator::Operator> {
     let ma = operator_to_matrix(a)?;
     let mb = operator_to_matrix(b)?;
-    let result = hisab::num::anticommutator(&ma, &mb).map_err(|e| KanaError::InvalidParameter {
-        reason: format!("anticommutator failed: {e}"),
-    })?;
+    let result = hisab::num::anticommutator(&ma, &mb)
+        .map_err(|e| KanaError::invalid(format!("anticommutator failed: {e}")))?;
     operator_from_matrix(&result)
 }
 

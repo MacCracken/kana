@@ -20,7 +20,14 @@ pub const MAX_QUBITS: usize = 28;
 ///
 /// Stores complex amplitudes as pairs of (real, imaginary) components.
 /// The state must be normalized: Σ|αᵢ|² = 1.
+///
+/// Qubit 0 is the most significant bit of a basis index: for two qubits,
+/// index 1 is |01⟩ (qubit 0 in |0⟩, qubit 1 in |1⟩).
+///
+/// Deserialization runs the same validation as [`StateVector::new`] and also
+/// checks that `num_qubits` matches the number of amplitudes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "StateVectorRepr")]
 pub struct StateVector {
     /// Complex amplitudes as (re, im) pairs.
     amplitudes: Vec<(f64, f64)>,
@@ -28,48 +35,140 @@ pub struct StateVector {
     num_qubits: usize,
 }
 
+/// Unvalidated serialized form of [`StateVector`].
+#[derive(Deserialize)]
+struct StateVectorRepr {
+    amplitudes: Vec<(f64, f64)>,
+    num_qubits: usize,
+}
+
+impl TryFrom<StateVectorRepr> for StateVector {
+    type Error = KanaError;
+
+    fn try_from(repr: StateVectorRepr) -> Result<Self> {
+        let state = Self::new(repr.amplitudes)?;
+        if state.num_qubits != repr.num_qubits {
+            return Err(KanaError::invalid(format!(
+                "num_qubits = {} does not match {} amplitudes",
+                repr.num_qubits,
+                state.amplitudes.len()
+            )));
+        }
+        Ok(state)
+    }
+}
+
+/// Number of amplitudes of an `n`-qubit register, saturating at `usize::MAX`.
+#[inline]
+#[must_use]
+pub(crate) const fn dimension_of(num_qubits: usize) -> usize {
+    if num_qubits >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        1usize << num_qubits
+    }
+}
+
+/// Cumulative Born-rule distribution of a state, for repeated sampling.
+pub(crate) struct Cdf {
+    /// Running sums of |αᵢ|².
+    cumulative: Vec<f64>,
+    /// Index of the last outcome with non-zero probability.
+    last_nonzero: usize,
+}
+
+impl Cdf {
+    /// Outcome for a uniform `r ∈ [0, 1)`: the first index whose cumulative
+    /// probability exceeds `r · total`. Never returns a zero-probability outcome.
+    #[inline]
+    #[must_use]
+    pub(crate) fn sample(&self, r: f64) -> usize {
+        let total = self.cumulative.last().copied().unwrap_or(0.0);
+        let target = r * total;
+        let idx = self.cumulative.partition_point(|&c| c <= target);
+        idx.min(self.last_nonzero)
+    }
+}
+
+/// Reject sampling values outside \[0, 1).
+pub(crate) fn validate_random_values(random_values: &[f64]) -> Result<()> {
+    match random_values.iter().find(|r| !(0.0..1.0).contains(*r)) {
+        Some(r) => Err(KanaError::invalid(format!(
+            "random value {r} not in [0, 1)"
+        ))),
+        None => Ok(()),
+    }
+}
+
 impl StateVector {
     /// Create a new state vector from complex amplitudes.
     ///
-    /// Validates that the dimension is a power of 2 and the state is normalized.
+    /// Validates that the dimension is a power of 2, every amplitude is finite,
+    /// and the state is normalized (|‖ψ‖ − 1| ≤ [`NORM_TOLERANCE`]).
     pub fn new(amplitudes: Vec<(f64, f64)>) -> Result<Self> {
         let dim = amplitudes.len();
         if dim == 0 || (dim & (dim - 1)) != 0 {
-            return Err(KanaError::InvalidParameter {
-                reason: format!("dimension {dim} is not a power of 2"),
-            });
+            return Err(KanaError::invalid(format!(
+                "dimension {dim} is not a power of 2"
+            )));
         }
         let num_qubits = dim.trailing_zeros() as usize;
         let state = Self {
             amplitudes,
             num_qubits,
         };
+        // A NaN or infinite amplitude makes the norm non-finite, so one pass
+        // checks both finiteness and normalization.
         let norm = state.norm();
+        if !norm.is_finite() {
+            return Err(Self::non_finite_error(&state.amplitudes));
+        }
         if (norm - 1.0).abs() > NORM_TOLERANCE {
-            return Err(KanaError::NotNormalized { norm });
+            return Err(KanaError::not_normalized(norm));
         }
         Ok(state)
     }
 
+    /// Error naming the first non-finite amplitude.
+    #[cold]
+    fn non_finite_error(amplitudes: &[(f64, f64)]) -> KanaError {
+        match amplitudes
+            .iter()
+            .position(|(re, im)| !re.is_finite() || !im.is_finite())
+        {
+            Some(i) => {
+                KanaError::invalid(format!("amplitude {i} is not finite: {:?}", amplitudes[i]))
+            }
+            None => KanaError::not_normalized(f64::INFINITY),
+        }
+    }
+
     /// Mutable access to amplitudes for in-place gate application.
     #[inline]
+    #[cfg_attr(not(any(feature = "circuit", feature = "parallel")), allow(dead_code))]
     pub(crate) fn amplitudes_mut(&mut self) -> &mut [(f64, f64)] {
         &mut self.amplitudes
     }
 
     /// Compute the memory required for an n-qubit state vector in bytes.
+    ///
+    /// Saturates at `usize::MAX` when the size is not representable.
     #[inline]
     #[must_use]
     pub const fn memory_bytes(num_qubits: usize) -> usize {
         // 2^n amplitudes × 2 f64 per amplitude × 8 bytes per f64
-        (1 << num_qubits) * 16
+        match dimension_of(num_qubits).checked_mul(16) {
+            Some(bytes) => bytes,
+            None => usize::MAX,
+        }
     }
 
     /// Create the |0⟩ state for n qubits (all zeros computational basis state).
     ///
     /// # Panics
     ///
-    /// Panics if `num_qubits` is 0 or exceeds `MAX_QUBITS`.
+    /// Panics if `num_qubits` is 0 or exceeds `MAX_QUBITS`, or the allocation
+    /// fails. Use [`try_zero`](Self::try_zero) to handle these as errors.
     #[must_use]
     pub fn zero(num_qubits: usize) -> Self {
         Self::try_zero(num_qubits).expect("failed to allocate state vector")
@@ -81,25 +180,30 @@ impl StateVector {
     /// For 16+ qubits, consider checking `memory_bytes()` first.
     pub fn try_zero(num_qubits: usize) -> Result<Self> {
         if num_qubits == 0 || num_qubits > MAX_QUBITS {
-            return Err(KanaError::InvalidParameter {
-                reason: format!("num_qubits must be 1..={MAX_QUBITS}, got {num_qubits}"),
-            });
+            return Err(KanaError::invalid(format!(
+                "num_qubits must be 1..={MAX_QUBITS}, got {num_qubits}"
+            )));
         }
         let dim = 1usize << num_qubits;
         let mut amps = Vec::new();
-        amps.try_reserve_exact(dim)
-            .map_err(|_| KanaError::InvalidParameter {
-                reason: format!(
-                    "cannot allocate {} bytes for {num_qubits}-qubit state",
-                    Self::memory_bytes(num_qubits)
-                ),
-            })?;
+        if amps.try_reserve_exact(dim).is_err() {
+            return Err(Self::alloc_error(num_qubits));
+        }
         amps.resize(dim, (0.0, 0.0));
         amps[0] = (1.0, 0.0);
         Ok(Self {
             amplitudes: amps,
             num_qubits,
         })
+    }
+
+    /// Error for a failed amplitude allocation.
+    #[cold]
+    fn alloc_error(num_qubits: usize) -> KanaError {
+        KanaError::invalid(format!(
+            "cannot allocate {} bytes for {num_qubits}-qubit state",
+            Self::memory_bytes(num_qubits)
+        ))
     }
 
     /// Create the |1⟩ state for a single qubit.
@@ -176,7 +280,7 @@ impl StateVector {
     /// Safe to call periodically during long circuit executions.
     pub fn renormalize(&mut self) {
         let n = self.norm();
-        if n > 0.0 && (n - 1.0).abs() > f64::EPSILON {
+        if n > 0.0 && n.is_finite() && (n - 1.0).abs() > f64::EPSILON {
             let inv_n = 1.0 / n;
             for (re, im) in &mut self.amplitudes {
                 *re *= inv_n;
@@ -210,7 +314,7 @@ impl StateVector {
             .iter()
             .enumerate()
             .map(|(i, (re, im))| (i, re * re + im * im))
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap_or((0, 0.0))
     }
 
@@ -228,10 +332,10 @@ impl StateVector {
     /// Inner product ⟨self|other⟩.
     pub fn inner_product(&self, other: &Self) -> Result<(f64, f64)> {
         if self.amplitudes.len() != other.amplitudes.len() {
-            return Err(KanaError::DimensionMismatch {
-                expected: self.amplitudes.len(),
-                got: other.amplitudes.len(),
-            });
+            return Err(KanaError::dimension_mismatch(
+                self.amplitudes.len(),
+                other.amplitudes.len(),
+            ));
         }
         let (mut re, mut im) = (0.0, 0.0);
         for ((a_re, a_im), (b_re, b_im)) in self.amplitudes.iter().zip(other.amplitudes.iter()) {
@@ -243,25 +347,79 @@ impl StateVector {
     }
 
     /// Tensor product |self⟩ ⊗ |other⟩.
+    ///
+    /// Returns an error if the combined system exceeds [`MAX_QUBITS`] or the
+    /// allocation fails.
     pub fn tensor_product(&self, other: &Self) -> Result<Self> {
-        let dim = self
-            .amplitudes
-            .len()
-            .checked_mul(other.amplitudes.len())
-            .ok_or_else(|| KanaError::InvalidParameter {
-                reason: "tensor product dimension overflow".into(),
-            })?;
-        let mut amps = Vec::with_capacity(dim);
+        let num_qubits = self.num_qubits + other.num_qubits;
+        if num_qubits > MAX_QUBITS {
+            return Err(KanaError::invalid(format!(
+                "tensor product has {num_qubits} qubits (maximum {MAX_QUBITS})"
+            )));
+        }
+        let mut amps = Vec::new();
+        if amps.try_reserve_exact(1usize << num_qubits).is_err() {
+            return Err(Self::alloc_error(num_qubits));
+        }
         for (a_re, a_im) in &self.amplitudes {
             for (b_re, b_im) in &other.amplitudes {
                 amps.push((a_re * b_re - a_im * b_im, a_re * b_im + a_im * b_re));
             }
         }
-        let num_qubits = self.num_qubits + other.num_qubits;
         Ok(Self {
             amplitudes: amps,
             num_qubits,
         })
+    }
+
+    /// Born-rule outcome for a single `r ∈ [0, 1)` with one linear scan.
+    ///
+    /// `r` is scaled by the total probability, so slight normalization drift
+    /// cannot select an outcome past the end, and outcomes with zero
+    /// probability are never selected.
+    fn born_outcome(&self, r: f64) -> usize {
+        let total: f64 = self
+            .amplitudes
+            .iter()
+            .map(|(re, im)| re * re + im * im)
+            .sum();
+        let target = r * total;
+        let mut cumulative = 0.0;
+        let mut last_nonzero = 0;
+        for (i, (re, im)) in self.amplitudes.iter().enumerate() {
+            let p = re * re + im * im;
+            if p > 0.0 {
+                last_nonzero = i;
+                cumulative += p;
+                if target < cumulative {
+                    return i;
+                }
+            }
+        }
+        last_nonzero
+    }
+
+    /// Cumulative distribution for repeated sampling.
+    pub(crate) fn cdf(&self) -> Cdf {
+        let mut running = 0.0;
+        let mut last_nonzero = 0;
+        let cumulative = self
+            .amplitudes
+            .iter()
+            .enumerate()
+            .map(|(i, (re, im))| {
+                let p = re * re + im * im;
+                if p > 0.0 {
+                    last_nonzero = i;
+                }
+                running += p;
+                running
+            })
+            .collect();
+        Cdf {
+            cumulative,
+            last_nonzero,
+        }
     }
 
     /// Measure the full state in the computational basis using Born rule.
@@ -269,22 +427,11 @@ impl StateVector {
     /// Takes a random value `r` in \[0, 1) to select the outcome deterministically.
     /// Returns `(outcome_index, collapsed_state)`.
     ///
-    /// The state collapses to the measured basis state.
+    /// The state collapses to the measured basis state. Outcomes with zero
+    /// probability are never returned.
     pub fn measure(&self, r: f64) -> Result<(usize, Self)> {
-        if !(0.0..1.0).contains(&r) {
-            return Err(KanaError::InvalidParameter {
-                reason: format!("random value {r} not in [0, 1)"),
-            });
-        }
-        let mut cumulative = 0.0;
-        let mut outcome = self.amplitudes.len() - 1;
-        for (i, (re, im)) in self.amplitudes.iter().enumerate() {
-            cumulative += re * re + im * im;
-            if r < cumulative {
-                outcome = i;
-                break;
-            }
-        }
+        validate_random_values(&[r])?;
+        let outcome = self.born_outcome(r);
         // Collapse to |outcome⟩
         let mut collapsed = vec![(0.0, 0.0); self.amplitudes.len()];
         collapsed[outcome] = (1.0, 0.0);
@@ -300,53 +447,49 @@ impl StateVector {
     /// Measure a single qubit, collapsing only that qubit.
     ///
     /// Returns `(bit_value, collapsed_state)` where bit_value is 0 or 1.
-    /// The remaining qubits are renormalized but not collapsed.
+    /// The remaining qubits are renormalized but not collapsed. An outcome
+    /// with zero probability is never returned.
     pub fn measure_qubit(&self, qubit: usize, r: f64) -> Result<(usize, Self)> {
         if qubit >= self.num_qubits {
-            return Err(KanaError::InvalidQubitIndex {
-                index: qubit,
-                num_qubits: self.num_qubits,
-            });
+            return Err(KanaError::invalid_qubit(qubit, self.num_qubits));
         }
-        if !(0.0..1.0).contains(&r) {
-            return Err(KanaError::InvalidParameter {
-                reason: format!("random value {r} not in [0, 1)"),
-            });
-        }
+        validate_random_values(&[r])?;
 
-        let bit_mask = 1 << (self.num_qubits - 1 - qubit);
+        let bit_mask = 1usize << (self.num_qubits - 1 - qubit);
 
-        // Calculate probability of measuring |0⟩ on this qubit
-        let mut prob_zero = 0.0;
+        let (mut p0, mut p1) = (0.0, 0.0);
         for (i, (re, im)) in self.amplitudes.iter().enumerate() {
+            let p = re * re + im * im;
             if i & bit_mask == 0 {
-                prob_zero += re * re + im * im;
+                p0 += p;
+            } else {
+                p1 += p;
             }
         }
 
-        let bit_value = if r < prob_zero { 0 } else { 1 };
-        let prob_selected = if bit_value == 0 {
-            prob_zero
-        } else {
-            1.0 - prob_zero
-        };
-
-        if prob_selected < NORM_TOLERANCE {
-            return Err(KanaError::DivisionByZero {
-                context: format!("qubit {qubit} measurement probability is zero"),
-            });
+        // r is scaled by the total probability; a boundary case that lands on
+        // a zero-probability outcome through rounding takes the other one.
+        let mut bit_value = usize::from(r * (p0 + p1) >= p0);
+        if bit_value == 1 && p1 <= 0.0 {
+            bit_value = 0;
+        }
+        let prob_selected = if bit_value == 0 { p0 } else { p1 };
+        if prob_selected <= 0.0 {
+            return Err(KanaError::division_by_zero(format!(
+                "qubit {qubit} has no measurable outcome (zero state)"
+            )));
         }
 
         // Collapse: zero out amplitudes inconsistent with measurement,
         // renormalize the rest
         let norm_factor = 1.0 / prob_selected.sqrt();
+        let keep = if bit_value == 0 { 0 } else { bit_mask };
         let collapsed: Vec<(f64, f64)> = self
             .amplitudes
             .iter()
             .enumerate()
             .map(|(i, &(re, im))| {
-                let qubit_is_one = (i & bit_mask) != 0;
-                if (bit_value == 0 && !qubit_is_one) || (bit_value == 1 && qubit_is_one) {
+                if i & bit_mask == keep {
                     (re * norm_factor, im * norm_factor)
                 } else {
                     (0.0, 0.0)
@@ -367,38 +510,26 @@ impl StateVector {
     ///
     /// Each `r` value in `random_values` must be in \[0, 1).
     /// Returns a vector of outcome indices (does NOT collapse — each sample
-    /// is independent from the original state).
+    /// is independent from the original state). Outcomes with zero probability
+    /// are never returned.
+    ///
+    /// Builds the cumulative distribution once and binary-searches it per
+    /// sample: O(2ⁿ + m log 2ⁿ) for m samples.
     pub fn sample(&self, random_values: &[f64]) -> Result<Vec<usize>> {
-        for &r in random_values {
-            if !(0.0..1.0).contains(&r) {
-                return Err(KanaError::InvalidParameter {
-                    reason: format!("random value {r} not in [0, 1)"),
-                });
-            }
-        }
-        let probs = self.probabilities();
-        Ok(random_values
-            .iter()
-            .map(|&r| {
-                let mut cumulative = 0.0;
-                let mut outcome = probs.len() - 1;
-                for (i, &p) in probs.iter().enumerate() {
-                    cumulative += p;
-                    if r < cumulative {
-                        outcome = i;
-                        break;
-                    }
-                }
-                outcome
-            })
-            .collect())
+        validate_random_values(random_values)?;
+        let cdf = self.cdf();
+        Ok(random_values.iter().map(|&r| cdf.sample(r)).collect())
     }
 
     /// Measure a single qubit in an arbitrary basis defined by a 2×2 unitary.
     ///
-    /// `basis_gate` rotates from the measurement basis to the computational basis.
-    /// For example: H for X-basis, S†H for Y-basis.
-    /// Returns `(bit_value, collapsed_state)`.
+    /// `basis_gate` rotates from the measurement basis to the computational basis:
+    /// H for the X basis, and the product H·S† (apply S†, then H) for the Y basis.
+    /// Returns `(bit_value, collapsed_state)`, rotated back to the original frame.
+    ///
+    /// Returns an error if `qubit` is out of range or `basis_gate` is not a
+    /// 2×2 unitary.
+    #[cfg(feature = "operator")]
     pub fn measure_in_basis(
         &self,
         qubit: usize,
@@ -406,45 +537,31 @@ impl StateVector {
         r: f64,
     ) -> Result<(usize, Self)> {
         if basis_gate.dim() != 2 {
-            return Err(KanaError::DimensionMismatch {
-                expected: 2,
-                got: basis_gate.dim(),
-            });
+            return Err(KanaError::dimension_mismatch(2, basis_gate.dim()));
+        }
+        if qubit >= self.num_qubits {
+            return Err(KanaError::invalid_qubit(qubit, self.num_qubits));
+        }
+        let deviation = basis_gate.unitarity_deviation();
+        if deviation.is_nan() || deviation > crate::operator::UNITARY_TOLERANCE {
+            return Err(KanaError::not_unitary(deviation));
         }
         // Apply basis rotation, measure in computational basis, rotate back
+        let bit = crate::kernels::qubit_bit(self.num_qubits, qubit);
         let mut rotated = self.clone();
-        Self::apply_1q_gate(&mut rotated, basis_gate, qubit);
-        let (bit, mut collapsed) = rotated.measure_qubit(qubit, r)?;
+        crate::kernels::apply_1q(
+            &mut rotated.amplitudes,
+            bit,
+            &crate::kernels::matrix_2x2(basis_gate.elements()),
+        );
+        let (outcome, mut collapsed) = rotated.measure_qubit(qubit, r)?;
         let basis_inv = basis_gate.dagger();
-        Self::apply_1q_gate(&mut collapsed, &basis_inv, qubit);
-        Ok((bit, collapsed))
-    }
-
-    /// Apply a 2×2 gate to a single qubit in-place (used by measure_in_basis).
-    fn apply_1q_gate(state: &mut Self, gate: &crate::operator::Operator, target: usize) {
-        let n = state.num_qubits;
-        let elems = gate.elements();
-        let (u00_re, u00_im) = elems[0];
-        let (u01_re, u01_im) = elems[1];
-        let (u10_re, u10_im) = elems[2];
-        let (u11_re, u11_im) = elems[3];
-        let bit = 1 << (n - 1 - target);
-        for i in 0..state.amplitudes.len() {
-            if i & bit != 0 {
-                continue;
-            }
-            let j = i | bit;
-            let (a_re, a_im) = state.amplitudes[i];
-            let (b_re, b_im) = state.amplitudes[j];
-            state.amplitudes[i] = (
-                u00_re * a_re - u00_im * a_im + u01_re * b_re - u01_im * b_im,
-                u00_re * a_im + u00_im * a_re + u01_re * b_im + u01_im * b_re,
-            );
-            state.amplitudes[j] = (
-                u10_re * a_re - u10_im * a_im + u11_re * b_re - u11_im * b_im,
-                u10_re * a_im + u10_im * a_re + u11_re * b_im + u11_im * b_re,
-            );
-        }
+        crate::kernels::apply_1q(
+            &mut collapsed.amplitudes,
+            bit,
+            &crate::kernels::matrix_2x2(basis_inv.elements()),
+        );
+        Ok((outcome, collapsed))
     }
 
     /// Bloch sphere representation for a single-qubit state.
@@ -454,36 +571,31 @@ impl StateVector {
     ///
     /// Bloch vector: (sin θ cos φ, sin θ sin φ, cos θ)
     /// - θ ∈ \[0, π\]: polar angle (0 = |0⟩, π = |1⟩)
-    /// - φ ∈ \[0, 2π): azimuthal angle
+    /// - φ ∈ \[0, 2π): azimuthal angle (0 at the poles, where it is undefined)
     pub fn bloch_angles(&self) -> Result<(f64, f64)> {
         if self.num_qubits != 1 {
-            return Err(KanaError::InvalidParameter {
-                reason: format!(
-                    "Bloch sphere only for single-qubit states, got {} qubits",
-                    self.num_qubits
-                ),
-            });
+            return Err(KanaError::invalid(format!(
+                "Bloch sphere only for single-qubit states, got {} qubits",
+                self.num_qubits
+            )));
         }
         let (a_re, a_im) = self.amplitudes[0];
         let (b_re, b_im) = self.amplitudes[1];
+        let alpha_abs = a_re.hypot(a_im);
+        let beta_abs = b_re.hypot(b_im);
 
-        // |α|² = probability of |0⟩ = cos²(θ/2)
-        let alpha_abs = (a_re * a_re + a_im * a_im).sqrt();
-        let theta = 2.0 * alpha_abs.acos();
+        // tan(θ/2) = |β|/|α|: well-conditioned everywhere, including the poles,
+        // and insensitive to normalization drift (acos(|α|) is NaN for |α| > 1).
+        let theta = 2.0 * beta_abs.atan2(alpha_abs);
 
-        // φ = arg(β) - arg(α)
-        let phi = if theta.abs() < NORM_TOLERANCE
-            || (std::f64::consts::PI - theta).abs() < NORM_TOLERANCE
-        {
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let phi = if alpha_abs <= NORM_TOLERANCE || beta_abs <= NORM_TOLERANCE {
             0.0 // at poles, φ is undefined — conventionally 0
         } else {
-            let arg_alpha = a_im.atan2(a_re);
-            let arg_beta = b_im.atan2(b_re);
-            let mut p = arg_beta - arg_alpha;
-            if p < 0.0 {
-                p += 2.0 * std::f64::consts::PI;
-            }
-            p
+            // φ = arg(β) − arg(α) = arg(conj(α)·β)
+            let p = (a_re * b_im - a_im * b_re).atan2(a_re * b_re + a_im * b_im);
+            let p = if p < 0.0 { p + two_pi } else { p };
+            if p >= two_pi { 0.0 } else { p }
         };
 
         Ok((theta, phi))
@@ -491,13 +603,27 @@ impl StateVector {
 
     /// Bloch vector (x, y, z) for a single-qubit state.
     ///
-    /// x = sin θ cos φ, y = sin θ sin φ, z = cos θ
+    /// x = sin θ cos φ, y = sin θ sin φ, z = cos θ. Computed directly as
+    /// (2 Re(ᾱβ), 2 Im(ᾱβ), |α|² − |β|²) / (|α|² + |β|²).
     pub fn bloch_vector(&self) -> Result<(f64, f64, f64)> {
-        let (theta, phi) = self.bloch_angles()?;
+        if self.num_qubits != 1 {
+            return Err(KanaError::invalid(format!(
+                "Bloch sphere only for single-qubit states, got {} qubits",
+                self.num_qubits
+            )));
+        }
+        let (a_re, a_im) = self.amplitudes[0];
+        let (b_re, b_im) = self.amplitudes[1];
+        let pa = a_re * a_re + a_im * a_im;
+        let pb = b_re * b_re + b_im * b_im;
+        let total = pa + pb;
+        // ᾱβ
+        let cross_re = a_re * b_re + a_im * b_im;
+        let cross_im = a_re * b_im - a_im * b_re;
         Ok((
-            theta.sin() * phi.cos(),
-            theta.sin() * phi.sin(),
-            theta.cos(),
+            2.0 * cross_re / total,
+            2.0 * cross_im / total,
+            (pa - pb) / total,
         ))
     }
 }
@@ -770,5 +896,175 @@ mod tests {
 
         let s = StateVector::plus();
         assert_eq!(s.support_size(), 2); // |0⟩ and |1⟩
+    }
+
+    #[test]
+    fn test_new_rejects_non_finite() {
+        assert!(StateVector::new(vec![(f64::NAN, 0.0), (0.0, 0.0)]).is_err());
+        assert!(StateVector::new(vec![(1.0, 0.0), (0.0, f64::INFINITY)]).is_err());
+        assert!(StateVector::new(vec![(f64::NAN, f64::NAN)]).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_validates() {
+        let bad_qubits = r#"{"amplitudes":[[1.0,0.0],[0.0,0.0]],"num_qubits":5}"#;
+        assert!(serde_json::from_str::<StateVector>(bad_qubits).is_err());
+        let unnormalized = r#"{"amplitudes":[[1.0,0.0],[1.0,0.0]],"num_qubits":1}"#;
+        assert!(serde_json::from_str::<StateVector>(unnormalized).is_err());
+        let not_pow2 = r#"{"amplitudes":[[1.0,0.0],[0.0,0.0],[0.0,0.0]],"num_qubits":1}"#;
+        assert!(serde_json::from_str::<StateVector>(not_pow2).is_err());
+        let s = StateVector::plus();
+        let back: StateVector = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.amplitudes(), s.amplitudes());
+        assert_eq!(back.num_qubits(), 1);
+    }
+
+    #[test]
+    fn test_measure_never_selects_zero_probability_outcome() {
+        // Norm slightly below 1: r near 1 used to fall through to the last
+        // index, which has probability 0.
+        let s = StateVector::new(vec![(1.0 - 1e-11, 0.0), (0.0, 0.0)]).unwrap();
+        let (outcome, collapsed) = s.measure(0.999_999_999_99).unwrap();
+        assert_eq!(outcome, 0);
+        assert!((collapsed.probability(0).unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(s.sample(&[0.999_999_999_999]).unwrap(), vec![0]);
+
+        let mut amps = vec![(0.0, 0.0); 8];
+        amps[2] = (1.0 - 5e-11, 0.0);
+        let s = StateVector::new(amps).unwrap();
+        let r = 1.0 - f64::EPSILON;
+        assert_eq!(s.measure(r).unwrap().0, 2);
+        assert_eq!(s.sample(&[0.0, 0.5, r]).unwrap(), vec![2, 2, 2]);
+    }
+
+    #[test]
+    fn test_measure_qubit_boundary_takes_possible_outcome() {
+        let s = StateVector::new(vec![(1.0 - 1e-11, 0.0), (0.0, 0.0)]).unwrap();
+        let (bit, collapsed) = s.measure_qubit(0, 1.0 - f64::EPSILON).unwrap();
+        assert_eq!(bit, 0);
+        assert!((collapsed.norm() - 1.0).abs() < 1e-12);
+        // Tiny but non-zero probabilities are still measurable.
+        let eps: f64 = 1e-6;
+        let s = StateVector::new(vec![((1.0 - eps * eps).sqrt(), 0.0), (eps, 0.0)]).unwrap();
+        let (bit, collapsed) = s.measure_qubit(0, 1.0 - 1e-13).unwrap();
+        assert_eq!(bit, 1);
+        assert!((collapsed.probability(1).unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_sample_matches_linear_scan() {
+        let mut seed = 42u64;
+        let mut amps: Vec<(f64, f64)> = (0..64)
+            .map(|i| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                // Some exact zeros to exercise the zero-probability skip.
+                if i % 7 == 0 {
+                    (0.0, 0.0)
+                } else {
+                    ((seed >> 40) as f64, (i as f64).sin())
+                }
+            })
+            .collect();
+        let norm = amps
+            .iter()
+            .map(|a| a.0 * a.0 + a.1 * a.1)
+            .sum::<f64>()
+            .sqrt();
+        for a in &mut amps {
+            *a = (a.0 / norm, a.1 / norm);
+        }
+        let s = StateVector::new(amps).unwrap();
+        let rs: Vec<f64> = (0..2000).map(|i| (i as f64 + 0.25) / 2000.0).collect();
+        let fast = s.sample(&rs).unwrap();
+        for (&r, &got) in rs.iter().zip(&fast) {
+            assert_eq!(got, s.measure(r).unwrap().0, "r = {r}");
+            assert!(s.probability(got).unwrap() > 0.0);
+        }
+    }
+
+    #[cfg(feature = "operator")]
+    #[test]
+    fn test_measure_in_basis_validates() {
+        use crate::operator::Operator;
+        let s = StateVector::zero(1);
+        assert!(s.measure_in_basis(5, &Operator::hadamard(), 0.5).is_err());
+        let not_unitary = Operator::new(2, vec![(1.0, 0.0), (1.0, 0.0), (0.0, 0.0), (1.0, 0.0)]);
+        assert!(s.measure_in_basis(0, &not_unitary.unwrap(), 0.5).is_err());
+        assert!(s.measure_in_basis(0, &Operator::cnot(), 0.5).is_err());
+    }
+
+    #[cfg(feature = "operator")]
+    #[test]
+    fn test_measure_in_y_basis() {
+        use crate::operator::Operator;
+        // |+i⟩ = (|0⟩ + i|1⟩)/√2; basis change H·S† maps it to |0⟩.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let plus_i = StateVector::new(vec![(s, 0.0), (0.0, s)]).unwrap();
+        let basis = Operator::hadamard()
+            .multiply(&Operator::phase_s().dagger())
+            .unwrap();
+        for r in [0.0, 0.5, 0.999] {
+            let (bit, after) = plus_i.measure_in_basis(0, &basis, r).unwrap();
+            assert_eq!(bit, 0);
+            let (re, im) = after.inner_product(&plus_i).unwrap();
+            assert!((re.hypot(im) - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_bloch_robust_to_normalization_drift() {
+        let s = StateVector::new(vec![(1.0 + 4e-11, 0.0), (0.0, 0.0)]).unwrap();
+        let (theta, phi) = s.bloch_angles().unwrap();
+        assert_eq!((theta, phi), (0.0, 0.0));
+        let (x, y, z) = s.bloch_vector().unwrap();
+        assert!(x.abs() < 1e-15 && y.abs() < 1e-15 && (z - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_bloch_phi_range_and_consistency() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        // |−i⟩: φ = 3π/2
+        let minus_i = StateVector::new(vec![(s, 0.0), (0.0, -s)]).unwrap();
+        let (theta, phi) = minus_i.bloch_angles().unwrap();
+        assert!((theta - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!((phi - 1.5 * std::f64::consts::PI).abs() < 1e-12);
+        // Global phase does not change the Bloch vector.
+        for k in 0..24 {
+            let theta = 0.13 * k as f64;
+            let phi = 0.29 * k as f64;
+            let g = 0.7 * k as f64;
+            let (c, sn) = ((theta / 2.0).cos(), (theta / 2.0).sin());
+            let state = StateVector::new(vec![
+                (c * g.cos(), c * g.sin()),
+                (sn * (g + phi).cos(), sn * (g + phi).sin()),
+            ])
+            .unwrap();
+            let (t, p) = state.bloch_angles().unwrap();
+            assert!((0.0..2.0 * std::f64::consts::PI).contains(&p));
+            let (x, y, z) = state.bloch_vector().unwrap();
+            assert!((x - t.sin() * p.cos()).abs() < 1e-12, "k={k}");
+            assert!((y - t.sin() * p.sin()).abs() < 1e-12, "k={k}");
+            assert!((z - t.cos()).abs() < 1e-12, "k={k}");
+        }
+    }
+
+    #[test]
+    fn test_memory_bytes_saturates() {
+        assert_eq!(StateVector::memory_bytes(28), (1usize << 28) * 16);
+        assert_eq!(StateVector::memory_bytes(60), usize::MAX);
+        assert_eq!(StateVector::memory_bytes(64), usize::MAX);
+        assert_eq!(StateVector::memory_bytes(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn test_tensor_product_respects_max_qubits() {
+        let big = StateVector::zero(15);
+        let other = StateVector::zero(14);
+        assert!(big.tensor_product(&other).is_err());
+        let small = StateVector::plus()
+            .tensor_product(&StateVector::zero(2))
+            .unwrap();
+        assert_eq!(small.num_qubits(), 3);
+        assert!((small.probability(0b100).unwrap() - 0.5).abs() < 1e-15);
     }
 }

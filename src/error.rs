@@ -27,6 +27,67 @@ pub enum KanaError {
 
 pub type Result<T> = std::result::Result<T, KanaError>;
 
+// Error constructors. Every error kana returns is built here, so each one is
+// recorded as a structured `tracing` event (target `kana`): `warn!` for rejected
+// input. With no subscriber installed the events cost one atomic load.
+// Some constructors are only reachable from feature-gated modules.
+#[cfg_attr(
+    not(all(feature = "state", feature = "operator", feature = "entanglement")),
+    allow(dead_code)
+)]
+impl KanaError {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn dimension_mismatch(expected: usize, got: usize) -> Self {
+        tracing::warn!(target: "kana", expected, got, "dimension mismatch");
+        Self::DimensionMismatch { expected, got }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn not_normalized(norm: f64) -> Self {
+        tracing::warn!(target: "kana", norm, "state vector not normalized");
+        Self::NotNormalized { norm }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn not_unitary(deviation: f64) -> Self {
+        tracing::warn!(target: "kana", deviation, "operator not unitary");
+        Self::NotUnitary { deviation }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn invalid_qubit(index: usize, num_qubits: usize) -> Self {
+        tracing::warn!(target: "kana", index, num_qubits, "invalid qubit index");
+        Self::InvalidQubitIndex { index, num_qubits }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn incompatible_subsystems() -> Self {
+        tracing::warn!(target: "kana", "incompatible subsystem dimensions");
+        Self::IncompatibleSubsystems
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn division_by_zero(context: impl Into<String>) -> Self {
+        let context = context.into();
+        tracing::warn!(target: "kana", %context, "division by zero");
+        Self::DivisionByZero { context }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn invalid(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        tracing::warn!(target: "kana", %reason, "invalid parameter");
+        Self::InvalidParameter { reason }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

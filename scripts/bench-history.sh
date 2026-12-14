@@ -116,8 +116,8 @@ format_ns() {
 }
 
 # Get baseline and latest commit info
-BASELINE_COMMIT=$(grep "^${BASELINE_TS}," "$HISTORY_FILE" | head -1 | cut -d',' -f2)
-LATEST_COMMIT=$(grep "^${LATEST_TS}," "$HISTORY_FILE" | head -1 | cut -d',' -f2)
+BASELINE_COMMIT=$(grep -m1 "^${BASELINE_TS}," "$HISTORY_FILE" | cut -d',' -f2)
+LATEST_COMMIT=$(grep -m1 "^${LATEST_TS}," "$HISTORY_FILE" | cut -d',' -f2)
 
 # Generate benchmarks.md with three-point tracking
 {
@@ -129,7 +129,7 @@ LATEST_COMMIT=$(grep "^${LATEST_TS}," "$HISTORY_FILE" | head -1 | cut -d',' -f2)
     echo "|-------|------|--------|"
     echo "| Baseline | ${BASELINE_TS} | \`${BASELINE_COMMIT}\` |"
     if [ -n "$PREV_TS" ] && [ "$PREV_TS" != "$BASELINE_TS" ] && [ "$PREV_TS" != "$LATEST_TS" ]; then
-        PREV_COMMIT=$(grep "^${PREV_TS}," "$HISTORY_FILE" | head -1 | cut -d',' -f2)
+        PREV_COMMIT=$(grep -m1 "^${PREV_TS}," "$HISTORY_FILE" | cut -d',' -f2)
         echo "| Previous | ${PREV_TS} | \`${PREV_COMMIT}\` |"
     fi
     echo "| Latest | ${LATEST_TS} | \`${LATEST_COMMIT}\` |"

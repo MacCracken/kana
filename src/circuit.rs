@@ -7,8 +7,18 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KanaError, Result};
+use crate::kernels;
+#[cfg(feature = "parallel")]
+use crate::kernels::{Layout2, Layout3};
+use crate::linalg::C;
 use crate::operator::Operator;
-use crate::state::StateVector;
+use crate::state::{StateVector, dimension_of};
+
+/// Reserved gate name for measurement markers.
+const MEASURE: &str = "M";
+
+/// Renormalize the state every this many gates during execution.
+const RENORMALIZE_EVERY: usize = 100;
 
 /// A gate applied to specific qubit(s) in a circuit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,13 +33,52 @@ pub struct Gate {
     operator: Option<Operator>,
 }
 
+impl Gate {
+    #[inline]
+    fn is_measurement(&self) -> bool {
+        self.name == MEASURE
+    }
+}
+
 /// A quantum circuit: a sequence of gates on a fixed number of qubits.
+///
+/// Gate operators are not serialized: a deserialized circuit keeps its gate
+/// names and targets (checked against `num_qubits`) but cannot be executed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "CircuitRepr")]
 pub struct Circuit {
     /// Number of qubits in the circuit.
     num_qubits: usize,
     /// Ordered list of gates to apply.
     gates: Vec<Gate>,
+}
+
+/// Unvalidated serialized form of [`Circuit`].
+#[derive(Deserialize)]
+struct CircuitRepr {
+    num_qubits: usize,
+    gates: Vec<Gate>,
+}
+
+impl TryFrom<CircuitRepr> for Circuit {
+    type Error = KanaError;
+
+    fn try_from(repr: CircuitRepr) -> Result<Self> {
+        for gate in &repr.gates {
+            let k = gate.targets.len();
+            if k == 0 || k > 3 || (gate.is_measurement() && k != 1) {
+                return Err(KanaError::invalid(format!(
+                    "gate '{}' has {k} targets",
+                    gate.name
+                )));
+            }
+            Circuit::check_targets(repr.num_qubits, &gate.targets)?;
+        }
+        Ok(Self {
+            num_qubits: repr.num_qubits,
+            gates: repr.gates,
+        })
+    }
 }
 
 impl Circuit {
@@ -56,55 +105,68 @@ impl Circuit {
         self.gates.len()
     }
 
-    /// Add a single-qubit gate.
-    pub fn add_gate(&mut self, name: &str, target: usize, operator: Operator) -> Result<()> {
-        if target >= self.num_qubits {
-            return Err(KanaError::InvalidQubitIndex {
-                index: target,
-                num_qubits: self.num_qubits,
-            });
+    /// Targets must be in range and pairwise distinct.
+    fn check_targets(num_qubits: usize, targets: &[usize]) -> Result<()> {
+        for (i, &t) in targets.iter().enumerate() {
+            if t >= num_qubits {
+                return Err(KanaError::invalid_qubit(t, num_qubits));
+            }
+            if targets[..i].contains(&t) {
+                return Err(KanaError::invalid(format!(
+                    "{}-qubit gate targets must be distinct",
+                    targets.len()
+                )));
+            }
         }
+        Ok(())
+    }
+
+    /// Validate a user-supplied gate before it is added.
+    fn check_gate(&self, name: &str, targets: &[usize], operator: &Operator) -> Result<()> {
+        if name == MEASURE {
+            return Err(KanaError::invalid(format!(
+                "gate name \"{MEASURE}\" is reserved for measurement"
+            )));
+        }
+        Self::check_targets(self.num_qubits, targets)?;
+        let expected = 1usize << targets.len();
+        if operator.dim() != expected {
+            return Err(KanaError::dimension_mismatch(expected, operator.dim()));
+        }
+        Ok(())
+    }
+
+    /// Append a gate whose targets and dimension are valid by construction.
+    #[inline]
+    fn push(&mut self, name: &str, targets: &[usize], operator: Option<Operator>) {
         self.gates.push(Gate {
             name: name.to_string(),
-            targets: vec![target],
-            operator: Some(operator),
+            targets: targets.to_vec(),
+            operator,
         });
+    }
+
+    /// Add a single-qubit gate.
+    ///
+    /// `operator` must be 2×2. The name `"M"` is reserved for measurements.
+    pub fn add_gate(&mut self, name: &str, target: usize, operator: Operator) -> Result<()> {
+        self.check_gate(name, &[target], &operator)?;
+        self.push(name, &[target], Some(operator));
         Ok(())
     }
 
     /// Add a two-qubit gate (e.g. CNOT, CZ, SWAP).
     ///
     /// `targets` should be `[control, target]` for controlled gates.
+    /// `operator` must be 4×4, indexed as |targets\[0\] targets\[1\]⟩.
     pub fn add_two_qubit_gate(
         &mut self,
         name: &str,
         targets: [usize; 2],
         operator: Operator,
     ) -> Result<()> {
-        for &t in &targets {
-            if t >= self.num_qubits {
-                return Err(KanaError::InvalidQubitIndex {
-                    index: t,
-                    num_qubits: self.num_qubits,
-                });
-            }
-        }
-        if targets[0] == targets[1] {
-            return Err(KanaError::InvalidParameter {
-                reason: "two-qubit gate targets must be distinct".into(),
-            });
-        }
-        if operator.dim() != 4 {
-            return Err(KanaError::DimensionMismatch {
-                expected: 4,
-                got: operator.dim(),
-            });
-        }
-        self.gates.push(Gate {
-            name: name.to_string(),
-            targets: targets.to_vec(),
-            operator: Some(operator),
-        });
+        self.check_gate(name, &targets, &operator)?;
+        self.push(name, &targets, Some(operator));
         Ok(())
     }
 
@@ -132,36 +194,15 @@ impl Circuit {
     /// Add a three-qubit gate (e.g. Toffoli, Fredkin).
     ///
     /// `targets` should be `[q0, q1, q2]` in the gate's qubit order.
+    /// `operator` must be 8×8.
     pub fn add_three_qubit_gate(
         &mut self,
         name: &str,
         targets: [usize; 3],
         operator: Operator,
     ) -> Result<()> {
-        for &t in &targets {
-            if t >= self.num_qubits {
-                return Err(KanaError::InvalidQubitIndex {
-                    index: t,
-                    num_qubits: self.num_qubits,
-                });
-            }
-        }
-        if targets[0] == targets[1] || targets[0] == targets[2] || targets[1] == targets[2] {
-            return Err(KanaError::InvalidParameter {
-                reason: "three-qubit gate targets must be distinct".into(),
-            });
-        }
-        if operator.dim() != 8 {
-            return Err(KanaError::DimensionMismatch {
-                expected: 8,
-                got: operator.dim(),
-            });
-        }
-        self.gates.push(Gate {
-            name: name.to_string(),
-            targets: targets.to_vec(),
-            operator: Some(operator),
-        });
+        self.check_gate(name, &targets, &operator)?;
+        self.push(name, &targets, Some(operator));
         Ok(())
     }
 
@@ -230,14 +271,14 @@ impl Circuit {
     pub fn teleportation() -> Self {
         let mut c = Self::new(3);
         // Create Bell pair: q1, q2
-        c.hadamard(1).unwrap();
-        c.cnot(1, 2).unwrap();
+        c.push("H", &[1], Some(Operator::hadamard()));
+        c.push("CNOT", &[1, 2], Some(Operator::cnot()));
         // Alice's operations on q0, q1
-        c.cnot(0, 1).unwrap();
-        c.hadamard(0).unwrap();
+        c.push("CNOT", &[0, 1], Some(Operator::cnot()));
+        c.push("H", &[0], Some(Operator::hadamard()));
         // Measurements
-        c.measure(0).unwrap();
-        c.measure(1).unwrap();
+        c.push(MEASURE, &[0], None);
+        c.push(MEASURE, &[1], None);
         c
     }
 
@@ -262,36 +303,39 @@ impl Circuit {
     ///
     /// Encoding: b1=1 → X, b0=1 → Z on Alice's qubit (q0).
     /// Decoding: CNOT(q0,q1), H(q0), then measure both.
+    #[must_use]
     pub fn superdense_coding(b0: bool, b1: bool) -> Self {
         let mut c = Self::new(2);
         // Create Bell pair
-        c.hadamard(0).unwrap();
-        c.cnot(0, 1).unwrap();
+        c.push("H", &[0], Some(Operator::hadamard()));
+        c.push("CNOT", &[0, 1], Some(Operator::cnot()));
         // Alice encodes
         if b1 {
-            c.pauli_x(0).unwrap();
+            c.push("X", &[0], Some(Operator::pauli_x()));
         }
         if b0 {
-            c.pauli_z(0).unwrap();
+            c.push("Z", &[0], Some(Operator::pauli_z()));
         }
         // Bob decodes
-        c.cnot(0, 1).unwrap();
-        c.hadamard(0).unwrap();
+        c.push("CNOT", &[0, 1], Some(Operator::cnot()));
+        c.push("H", &[0], Some(Operator::hadamard()));
         // Measure
-        c.measure(0).unwrap();
-        c.measure(1).unwrap();
+        c.push(MEASURE, &[0], None);
+        c.push(MEASURE, &[1], None);
         c
     }
 
-    /// Add rotation gates.
+    /// Add an Rx rotation gate.
     pub fn rx(&mut self, target: usize, theta: f64) -> Result<()> {
         self.add_gate("Rx", target, Operator::rx(theta))
     }
 
+    /// Add an Ry rotation gate.
     pub fn ry(&mut self, target: usize, theta: f64) -> Result<()> {
         self.add_gate("Ry", target, Operator::ry(theta))
     }
 
+    /// Add an Rz rotation gate.
     pub fn rz(&mut self, target: usize, theta: f64) -> Result<()> {
         self.add_gate("Rz", target, Operator::rz(theta))
     }
@@ -313,11 +357,11 @@ impl Circuit {
         let output = n;
 
         // Prepare output qubit in |1⟩
-        c.pauli_x(output).unwrap();
+        c.push("X", &[output], Some(Operator::pauli_x()));
 
         // Apply H to all qubits
         for q in 0..total {
-            c.hadamard(q).unwrap();
+            c.push("H", &[q], Some(Operator::hadamard()));
         }
 
         // Apply oracle
@@ -326,12 +370,12 @@ impl Circuit {
 
         // Apply H to input qubits
         for q in 0..n {
-            c.hadamard(q).unwrap();
+            c.push("H", &[q], Some(Operator::hadamard()));
         }
 
         // Measure input qubits
         for q in 0..n {
-            c.measure(q).unwrap();
+            c.push(MEASURE, &[q], None);
         }
         c
     }
@@ -341,8 +385,10 @@ impl Circuit {
     /// `oracle`: marks target states by flipping their phase.
     /// `iterations`: number of Grover iterations (optimal ≈ π/4 · √(2^n)).
     ///
-    /// For n > 3, uses ancilla qubits for the multi-controlled-Z decomposition.
-    /// Total qubits = n + max(0, n-3) ancillas.
+    /// For n > 3, uses ancilla qubits (starting at index n, returned to |0⟩)
+    /// for the multi-controlled-Z decomposition.
+    /// Total qubits = n + max(0, n-3) ancillas. For n = 0 the circuit is empty
+    /// and the oracle is not called.
     pub fn grover<F>(n: usize, iterations: usize, oracle: F) -> Self
     where
         F: Fn(&mut Self, &[usize]),
@@ -350,11 +396,14 @@ impl Circuit {
         let n_ancilla = n.saturating_sub(3);
         let total_qubits = n + n_ancilla;
         let mut c = Self::new(total_qubits);
+        if n == 0 {
+            return c;
+        }
         let qubits: Vec<usize> = (0..n).collect();
 
         // Initial superposition on data qubits
         for &q in &qubits {
-            c.hadamard(q).unwrap();
+            c.push("H", &[q], Some(Operator::hadamard()));
         }
 
         for _ in 0..iterations {
@@ -364,24 +413,24 @@ impl Circuit {
             // Diffusion operator: 2|s⟩⟨s| − I where |s⟩ = H|0⟩^⊗n
             // = H^⊗n (2|0⟩⟨0| − I) H^⊗n
             for &q in &qubits {
-                c.hadamard(q).unwrap();
+                c.push("H", &[q], Some(Operator::hadamard()));
             }
             for &q in &qubits {
-                c.pauli_x(q).unwrap();
+                c.push("X", &[q], Some(Operator::pauli_x()));
             }
             // Multi-controlled Z: phase flip |11...1⟩
-            Self::multi_controlled_z(&mut c, &qubits, n);
+            Self::multi_controlled_z(&mut c, &qubits);
             for &q in &qubits {
-                c.pauli_x(q).unwrap();
+                c.push("X", &[q], Some(Operator::pauli_x()));
             }
             for &q in &qubits {
-                c.hadamard(q).unwrap();
+                c.push("H", &[q], Some(Operator::hadamard()));
             }
         }
 
         // Measure data qubits only
         for &q in &qubits {
-            c.measure(q).unwrap();
+            c.push(MEASURE, &[q], None);
         }
         c
     }
@@ -389,75 +438,83 @@ impl Circuit {
     /// Append a multi-controlled-Z gate on the given qubits.
     ///
     /// For n=1: Z gate. For n=2: CZ. For n=3: H-Toffoli-H.
-    /// For n>3: Toffoli cascade with ancilla qubits starting at index n.
-    fn multi_controlled_z(c: &mut Self, qubits: &[usize], n: usize) {
-        if n == 1 {
-            c.pauli_z(qubits[0]).unwrap();
-        } else if n == 2 {
-            c.cz(qubits[0], qubits[1]).unwrap();
-        } else {
-            let last = qubits[n - 1];
-            c.hadamard(last).unwrap();
-            if n == 3 {
-                c.toffoli(qubits[0], qubits[1], last).unwrap();
-            } else {
-                // Toffoli cascade: use ancilla qubits at indices n, n+1, ...
-                // Forward pass: reduce n controls to 1 using ancillas
-                let ancilla_start = n; // ancilla qubit indices in the circuit
-                // First Toffoli: controls[0], controls[1] → ancilla[0]
-                c.toffoli(qubits[0], qubits[1], ancilla_start).unwrap();
-                // Subsequent Toffolis: controls[i], ancilla[i-2] → ancilla[i-1]
-                for (idx, &q) in qubits[2..(n - 1)].iter().enumerate() {
-                    c.toffoli(q, ancilla_start + idx, ancilla_start + idx + 1)
-                        .unwrap();
+    /// For n>3: H, a Toffoli V-chain computing the AND of the first n−2
+    /// controls into n−3 ancillas (indices n, n+1, …), a Toffoli from the last
+    /// control and last ancilla onto the target, uncomputation, H.
+    fn multi_controlled_z(c: &mut Self, qubits: &[usize]) {
+        let n = qubits.len();
+        let toffoli = |c: &mut Self, a: usize, b: usize, t: usize| {
+            c.push("Toffoli", &[a, b, t], Some(Operator::toffoli()));
+        };
+        match n {
+            0 => {}
+            1 => c.push("Z", &[qubits[0]], Some(Operator::pauli_z())),
+            2 => c.push("CZ", &[qubits[0], qubits[1]], Some(Operator::cz())),
+            _ => {
+                let last = qubits[n - 1];
+                c.push("H", &[last], Some(Operator::hadamard()));
+                if n == 3 {
+                    toffoli(c, qubits[0], qubits[1], last);
+                } else {
+                    let anc = |i: usize| n + i;
+                    // Forward: anc(0) = q0 ∧ q1, anc(i−1) = q_i ∧ anc(i−2)
+                    toffoli(c, qubits[0], qubits[1], anc(0));
+                    for (k, &q) in qubits[2..=n - 3].iter().enumerate() {
+                        toffoli(c, q, anc(k), anc(k + 1));
+                    }
+                    // Target flip: q_{n−2} ∧ anc(n−4)
+                    toffoli(c, qubits[n - 2], anc(n - 4), last);
+                    // Uncompute ancillas
+                    for (k, &q) in qubits[2..=n - 3].iter().enumerate().rev() {
+                        toffoli(c, q, anc(k), anc(k + 1));
+                    }
+                    toffoli(c, qubits[0], qubits[1], anc(0));
                 }
-                // Final CNOT: last ancilla → target (last data qubit)
-                c.cnot(ancilla_start + n - 3, last).unwrap();
-                // Reverse pass: uncompute ancillas
-                for (idx, &q) in qubits[2..(n - 1)].iter().enumerate().rev() {
-                    c.toffoli(q, ancilla_start + idx, ancilla_start + idx + 1)
-                        .unwrap();
-                }
-                c.toffoli(qubits[0], qubits[1], ancilla_start).unwrap();
+                c.push("H", &[last], Some(Operator::hadamard()));
             }
-            c.hadamard(last).unwrap();
         }
+    }
+
+    /// Controlled-phase angle π/2^k.
+    #[inline]
+    fn qft_angle(k: usize) -> f64 {
+        std::f64::consts::PI * 0.5f64.powi(i32::try_from(k).unwrap_or(i32::MAX))
     }
 
     /// Build a Quantum Fourier Transform circuit on n qubits.
     ///
     /// Applies the QFT: |j⟩ → (1/√N) Σₖ e^(2πijk/N) |k⟩
+    #[must_use]
     pub fn qft(n: usize) -> Self {
         let mut c = Self::new(n);
         for j in 0..n {
-            c.hadamard(j).unwrap();
+            c.push("H", &[j], Some(Operator::hadamard()));
             for k in (j + 1)..n {
-                let angle = std::f64::consts::PI / (1 << (k - j)) as f64;
-                let cp = Operator::controlled(&Operator::phase(angle)).unwrap();
-                c.add_two_qubit_gate("CP", [k, j], cp).unwrap();
+                let cp = Operator::controlled_phase(Self::qft_angle(k - j));
+                c.push("CP", &[k, j], Some(cp));
             }
         }
         // Swap qubits to reverse order (standard QFT convention)
         for i in 0..n / 2 {
-            c.swap(i, n - 1 - i).unwrap();
+            c.push("SWAP", &[i, n - 1 - i], Some(Operator::swap()));
         }
         c
     }
 
     /// Build an inverse QFT circuit on n qubits.
+    #[must_use]
     pub fn inverse_qft(n: usize) -> Self {
         let mut c = Self::new(n);
         // Reverse swap
         for i in 0..n / 2 {
-            c.swap(i, n - 1 - i).unwrap();
+            c.push("SWAP", &[i, n - 1 - i], Some(Operator::swap()));
         }
         for j in (0..n).rev() {
             for k in ((j + 1)..n).rev() {
-                let angle = -std::f64::consts::PI / (1 << (k - j)) as f64;
-                let cp = Operator::controlled(&Operator::phase(angle)).unwrap();
-                c.add_two_qubit_gate("CP", [k, j], cp).unwrap();
+                let cp = Operator::controlled_phase(-Self::qft_angle(k - j));
+                c.push("CP", &[k, j], Some(cp));
             }
-            c.hadamard(j).unwrap();
+            c.push("H", &[j], Some(Operator::hadamard()));
         }
         c
     }
@@ -468,30 +525,31 @@ impl Circuit {
     /// each qubit gets (Ry, Rz), then CNOT entanglement between adjacent pairs.
     /// Total params needed: n_qubits * 2 * n_layers.
     pub fn vqe_ansatz(n_qubits: usize, n_layers: usize, params: &[f64]) -> Result<Self> {
-        let params_needed = n_qubits * 2 * n_layers;
+        let params_needed = n_qubits
+            .checked_mul(2)
+            .and_then(|x| x.checked_mul(n_layers))
+            .ok_or_else(|| KanaError::invalid("VQE ansatz parameter count overflows"))?;
         if params.len() != params_needed {
-            return Err(KanaError::InvalidParameter {
-                reason: format!(
-                    "VQE ansatz needs {} params ({} qubits × 2 × {} layers), got {}",
-                    params_needed,
-                    n_qubits,
-                    n_layers,
-                    params.len()
-                ),
-            });
+            return Err(KanaError::invalid(format!(
+                "VQE ansatz needs {} params ({} qubits × 2 × {} layers), got {}",
+                params_needed,
+                n_qubits,
+                n_layers,
+                params.len()
+            )));
         }
         let mut c = Self::new(n_qubits);
         let mut idx = 0;
-        for _layer in 0..n_layers {
+        for _ in 0..n_layers {
             // Rotation layer
             for q in 0..n_qubits {
-                c.ry(q, params[idx])?;
-                c.rz(q, params[idx + 1])?;
+                c.push("Ry", &[q], Some(Operator::ry(params[idx])));
+                c.push("Rz", &[q], Some(Operator::rz(params[idx + 1])));
                 idx += 2;
             }
             // Entanglement layer
             for q in 0..n_qubits.saturating_sub(1) {
-                c.cnot(q, q + 1)?;
+                c.push("CNOT", &[q, q + 1], Some(Operator::cnot()));
             }
         }
         Ok(c)
@@ -501,70 +559,47 @@ impl Circuit {
     ///
     /// When the circuit is executed with `execute_with_measurement`,
     /// this causes projective measurement and state collapse at this point.
+    /// [`execute`](Self::execute) and [`execute_on`](Self::execute_on) skip it.
     pub fn measure(&mut self, target: usize) -> Result<()> {
         if target >= self.num_qubits {
-            return Err(KanaError::InvalidQubitIndex {
-                index: target,
-                num_qubits: self.num_qubits,
-            });
+            return Err(KanaError::invalid_qubit(target, self.num_qubits));
         }
-        self.gates.push(Gate {
-            name: "M".to_string(),
-            targets: vec![target],
-            operator: None,
-        });
+        self.push(MEASURE, &[target], None);
         Ok(())
     }
 
     /// Return an optimized copy of this circuit.
     ///
-    /// Optimizations applied:
+    /// Optimizations applied (to adjacent gates only; measurements are barriers):
     /// - Adjacent single-qubit gates on the same target are fused (matrix multiply)
-    /// - Inverse gate pairs are cancelled (HH=I, XX=I, CNOT·CNOT=I, etc.)
-    /// - Identity-like fused gates are removed
+    /// - Adjacent gates on the same targets whose product is the identity are
+    ///   cancelled (HH, XX, CNOT·CNOT, S·S†, CP(θ)·CP(−θ), …). The check uses the
+    ///   operator matrices, not the gate names.
+    /// - Identity fused gates are removed
     #[must_use]
+    #[tracing::instrument(level = "trace", target = "kana", skip_all, fields(gates = self.gates.len()))]
     pub fn optimize(&self) -> Self {
-        let mut optimized_gates: Vec<Gate> = Vec::new();
+        let mut optimized_gates: Vec<Gate> = Vec::with_capacity(self.gates.len());
 
         for gate in &self.gates {
-            // Check for inverse cancellation: same gate type + same targets → cancel
-            if gate.name != "M" && !optimized_gates.is_empty() {
-                let prev = optimized_gates.last().unwrap();
-                if prev.targets == gate.targets
-                    && prev.name == gate.name
-                    && Self::is_self_inverse(&gate.name)
-                {
+            if let (Some(prev), Some(gate_op)) = (optimized_gates.last_mut(), &gate.operator)
+                && !prev.is_measurement()
+                && !gate.is_measurement()
+                && prev.targets == gate.targets
+                && let Some(prev_op) = &prev.operator
+                && let Ok(product) = gate_op.multiply(prev_op)
+            {
+                if Self::is_near_identity(&product) {
+                    // Inverse pair (or a fused run that became the identity).
                     optimized_gates.pop();
                     continue;
                 }
-            }
-
-            // Fuse adjacent single-qubit gates on the same target
-            if gate.targets.len() == 1 && gate.operator.is_some() && gate.name != "M" {
-                let target = gate.targets[0];
-                let can_fuse = optimized_gates.last().is_some_and(|prev| {
-                    prev.targets.len() == 1
-                        && prev.targets[0] == target
-                        && prev.operator.is_some()
-                        && prev.name != "M"
-                });
-                if can_fuse {
-                    let prev = optimized_gates.last_mut().unwrap();
-                    let fused = prev
-                        .operator
-                        .as_ref()
-                        .zip(gate.operator.as_ref())
-                        .and_then(|(prev_op, gate_op)| gate_op.multiply(prev_op).ok());
-                    if let Some(fused) = fused {
-                        // Check if the fused gate is approximately identity → remove
-                        if Self::is_near_identity(&fused) {
-                            optimized_gates.pop();
-                        } else {
-                            prev.operator = Some(fused);
-                            prev.name = format!("{}+{}", prev.name, gate.name);
-                        }
-                        continue;
-                    }
+                if gate.targets.len() == 1 {
+                    // Fuse adjacent single-qubit gates.
+                    prev.operator = Some(product);
+                    prev.name.push('+');
+                    prev.name.push_str(&gate.name);
+                    continue;
                 }
             }
             optimized_gates.push(gate.clone());
@@ -576,252 +611,162 @@ impl Circuit {
         }
     }
 
-    /// Check if a gate is its own inverse (involutory).
-    fn is_self_inverse(name: &str) -> bool {
-        matches!(name, "H" | "X" | "Y" | "Z" | "CNOT" | "CZ" | "SWAP")
-    }
-
     /// Check if an operator is approximately the identity matrix.
     fn is_near_identity(op: &Operator) -> bool {
         let dim = op.dim();
-        let elems = op.elements();
-        for i in 0..dim {
-            for j in 0..dim {
-                let (re, im) = elems[i * dim + j];
-                let expected = if i == j { 1.0 } else { 0.0 };
-                if (re - expected).abs() > 1e-8 || im.abs() > 1e-8 {
-                    return false;
-                }
-            }
-        }
-        true
+        op.elements().iter().enumerate().all(|(idx, &(re, im))| {
+            let expected = if idx / dim == idx % dim { 1.0 } else { 0.0 };
+            (re - expected).abs() <= 1e-8 && im.abs() <= 1e-8
+        })
     }
 
     /// Execute the circuit on the |0...0⟩ initial state.
+    ///
+    /// Measurement markers are skipped. Returns an error if the circuit has
+    /// 0 or more than [`MAX_QUBITS`](crate::state::MAX_QUBITS) qubits.
     pub fn execute(&self) -> Result<StateVector> {
-        self.execute_on(StateVector::zero(self.num_qubits))
+        self.execute_on(StateVector::try_zero(self.num_qubits)?)
     }
 
     /// Execute the circuit on a given initial state.
     ///
-    /// Uses direct statevector simulation for 1 and 2-qubit gates (O(2^n) per gate)
-    /// instead of full matrix expansion (O(4^n)). Falls back to matrix expansion
-    /// for 3-qubit gates.
+    /// Applies 1-, 2- and 3-qubit gates directly to the amplitudes, O(2^n) per
+    /// gate. Measurement markers are skipped; use
+    /// [`execute_on_with_measurement`](Self::execute_on_with_measurement) to
+    /// collapse at them.
+    #[tracing::instrument(level = "trace", target = "kana", skip_all, fields(num_qubits = self.num_qubits, gates = self.gates.len()))]
     pub fn execute_on(&self, mut state: StateVector) -> Result<StateVector> {
-        if state.num_qubits() != self.num_qubits {
-            return Err(KanaError::DimensionMismatch {
-                expected: 1 << self.num_qubits,
-                got: state.dimension(),
-            });
-        }
-        let mut gate_count = 0u32;
+        self.check_state(&state)?;
+        let mut gate_count = 0usize;
         for gate in &self.gates {
-            if gate.name == "M" {
+            if gate.is_measurement() {
                 continue;
             }
-            let op = gate.operator.as_ref().ok_or_else(|| KanaError::InvalidParameter {
-                reason: format!(
-                    "gate '{}' has no operator (deserialized circuits cannot be executed directly)",
-                    gate.name
-                ),
-            })?;
-            Self::apply_gate_direct(&mut state, op, &gate.targets, self)?;
+            Self::apply_gate(&mut state, Self::operator_of(gate)?, &gate.targets)?;
             gate_count += 1;
             // Periodic renormalization to prevent floating-point drift
-            if gate_count.is_multiple_of(100) {
+            if gate_count.is_multiple_of(RENORMALIZE_EVERY) {
                 state.renormalize();
             }
         }
         Ok(state)
     }
 
-    /// Dispatch a gate to the appropriate direct-application method.
-    ///
-    /// When the `parallel` feature is enabled and the statevector is large,
-    /// uses rayon-parallelized versions automatically.
-    fn apply_gate_direct(
-        state: &mut StateVector,
-        op: &Operator,
-        targets: &[usize],
-        circuit: &Self,
-    ) -> Result<()> {
-        #[cfg(feature = "parallel")]
-        let use_par = state.dimension() >= 1024;
-        #[cfg(not(feature = "parallel"))]
-        let use_par = false;
+    #[inline]
+    fn check_state(&self, state: &StateVector) -> Result<()> {
+        if state.num_qubits() != self.num_qubits {
+            return Err(KanaError::dimension_mismatch(
+                dimension_of(self.num_qubits),
+                state.dimension(),
+            ));
+        }
+        Ok(())
+    }
 
-        match targets.len() {
-            1 if op.dim() == 2 => {
-                #[cfg(feature = "parallel")]
-                if use_par {
-                    crate::parallel::apply_single_qubit_par(state, op, targets[0]);
+    #[inline]
+    fn operator_of(gate: &Gate) -> Result<&Operator> {
+        gate.operator.as_ref().ok_or_else(|| {
+            KanaError::invalid(format!(
+                "gate '{}' has no operator (deserialized circuits cannot be executed directly)",
+                gate.name
+            ))
+        })
+    }
+
+    /// Execution loop with measurement: markers collapse the state, each
+    /// consuming the next random value.
+    fn run_measured(
+        &self,
+        mut state: StateVector,
+        random_values: &[f64],
+    ) -> Result<(StateVector, Vec<(usize, usize)>)> {
+        self.check_state(&state)?;
+        let mut measurements = Vec::new();
+        let mut r_idx = 0;
+        let mut gate_count = 0usize;
+        for gate in &self.gates {
+            if gate.is_measurement() {
+                let r = random_values.get(r_idx).copied().ok_or_else(|| {
+                    KanaError::invalid("not enough random values for measurements")
+                })?;
+                r_idx += 1;
+                let target = gate.targets[0];
+                let (bit, collapsed) = state.measure_qubit(target, r)?;
+                state = collapsed;
+                measurements.push((target, bit));
+                continue;
+            }
+            Self::apply_gate(&mut state, Self::operator_of(gate)?, &gate.targets)?;
+            gate_count += 1;
+            if gate_count.is_multiple_of(RENORMALIZE_EVERY) {
+                state.renormalize();
+            }
+        }
+        Ok((state, measurements))
+    }
+
+    /// Apply one gate in place.
+    ///
+    /// With the `parallel` feature, statevectors of at least
+    /// `parallel::PAR_THRESHOLD` amplitudes use the rayon kernels.
+    #[inline]
+    fn apply_gate(state: &mut StateVector, op: &Operator, targets: &[usize]) -> Result<()> {
+        let n = state.num_qubits();
+        let amps = state.amplitudes_mut();
+        #[cfg(feature = "parallel")]
+        let par = amps.len() >= crate::parallel::PAR_THRESHOLD;
+        match (targets, op.dim()) {
+            (&[t], 2) => {
+                let bit = kernels::qubit_bit(n, t);
+                let m = kernels::matrix_2x2(op.elements());
+                if amps.len() <= kernels::SMALL_DIM {
+                    kernels::apply_1q_indexed(amps, bit, &m);
                     return Ok(());
                 }
-                Self::apply_single_qubit_direct(state, op, targets[0]);
-            }
-            2 if op.dim() == 4 => {
                 #[cfg(feature = "parallel")]
-                if use_par {
-                    crate::parallel::apply_two_qubit_par(state, op, targets[0], targets[1]);
+                if par {
+                    crate::parallel::par_1q(amps, bit, &m);
                     return Ok(());
                 }
-                Self::apply_two_qubit_direct(state, op, targets[0], targets[1]);
+                kernels::apply_1q(amps, bit, &m);
             }
-            3 if op.dim() == 8 => {
-                #[cfg(feature = "parallel")]
-                if use_par {
-                    crate::parallel::apply_three_qubit_par(
-                        state, op, targets[0], targets[1], targets[2],
-                    );
-                    return Ok(());
-                }
-                Self::apply_three_qubit_direct(state, op, targets[0], targets[1], targets[2]);
-            }
+            (&[q0, q1], 4) => Self::apply_2q_gate(amps, n, q0, q1, op),
+            (&[q0, q1, q2], 8) => Self::apply_3q_gate(amps, n, [q0, q1, q2], op),
             _ => {
-                let full_op = circuit.expand_gate(op, targets)?;
-                *state = full_op.apply(state)?;
+                return Err(KanaError::invalid(format!(
+                    "{}-qubit gate with a {}×{} operator is not supported",
+                    targets.len(),
+                    op.dim(),
+                    op.dim()
+                )));
             }
         }
         Ok(())
     }
 
-    /// Apply a 2×2 gate directly to state amplitudes on target qubit.
-    ///
-    /// For each pair of amplitudes where the target qubit differs (0 vs 1),
-    /// apply the 2×2 matrix. O(2^n) work, O(2^(n-1)) iterations.
-    #[inline]
-    pub(crate) fn apply_single_qubit_direct(
-        state: &mut StateVector,
-        gate: &Operator,
-        target: usize,
-    ) {
-        let n = state.num_qubits();
-        let elems = gate.elements();
-        let (u00_re, u00_im) = elems[0];
-        let (u01_re, u01_im) = elems[1];
-        let (u10_re, u10_im) = elems[2];
-        let (u11_re, u11_im) = elems[3];
-
-        let bit = 1 << (n - 1 - target);
-        let amps = state.amplitudes_mut();
-
-        for i in 0..amps.len() {
-            if i & bit != 0 {
-                continue;
-            }
-            let j = i | bit;
-            let (a_re, a_im) = amps[i];
-            let (b_re, b_im) = amps[j];
-
-            amps[i] = (
-                u00_re * a_re - u00_im * a_im + u01_re * b_re - u01_im * b_im,
-                u00_re * a_im + u00_im * a_re + u01_re * b_im + u01_im * b_re,
-            );
-            amps[j] = (
-                u10_re * a_re - u10_im * a_im + u11_re * b_re - u11_im * b_im,
-                u10_re * a_im + u10_im * a_re + u11_re * b_im + u11_im * b_re,
-            );
+    /// Two-qubit arm of [`apply_gate`](Self::apply_gate), kept out of line so the
+    /// single-qubit path stays small.
+    #[inline(never)]
+    fn apply_2q_gate(amps: &mut [C], n: usize, q0: usize, q1: usize, op: &Operator) {
+        #[cfg(feature = "parallel")]
+        if amps.len() >= crate::parallel::PAR_THRESHOLD {
+            crate::parallel::par_2q(amps, &Layout2::new(n, q0, q1, op.elements()));
+            return;
         }
+        let bits = [kernels::qubit_bit(n, q0), kernels::qubit_bit(n, q1)];
+        kernels::apply_indexed::<4>(amps, &bits, op.elements());
     }
 
-    /// Apply a 4×4 gate directly to state amplitudes on two target qubits.
-    ///
-    /// For each group of 4 amplitudes where the two target qubits take all
-    /// combinations (00, 01, 10, 11), apply the 4×4 matrix. O(2^n) per gate.
-    #[inline]
-    pub(crate) fn apply_two_qubit_direct(
-        state: &mut StateVector,
-        gate: &Operator,
-        q0: usize,
-        q1: usize,
-    ) {
-        let n = state.num_qubits();
-        let elems = gate.elements();
-        let bit0 = 1 << (n - 1 - q0);
-        let bit1 = 1 << (n - 1 - q1);
-        let amps = state.amplitudes_mut();
-
-        for i in 0..amps.len() {
-            // Only process when both target bits are 0 (process each group once)
-            if i & bit0 != 0 || i & bit1 != 0 {
-                continue;
-            }
-            let i00 = i;
-            let i01 = i | bit1;
-            let i10 = i | bit0;
-            let i11 = i | bit0 | bit1;
-
-            let a = [amps[i00], amps[i01], amps[i10], amps[i11]];
-            for (out_idx, &target_i) in [i00, i01, i10, i11].iter().enumerate() {
-                let (mut re, mut im) = (0.0, 0.0);
-                for (in_idx, &(s_re, s_im)) in a.iter().enumerate() {
-                    let (m_re, m_im) = elems[out_idx * 4 + in_idx];
-                    re += m_re * s_re - m_im * s_im;
-                    im += m_re * s_im + m_im * s_re;
-                }
-                amps[target_i] = (re, im);
-            }
+    /// Three-qubit arm of [`apply_gate`](Self::apply_gate).
+    #[inline(never)]
+    fn apply_3q_gate(amps: &mut [C], n: usize, targets: [usize; 3], op: &Operator) {
+        #[cfg(feature = "parallel")]
+        if amps.len() >= crate::parallel::PAR_THRESHOLD {
+            crate::parallel::par_3q(amps, &Layout3::new(n, targets, op.elements()));
+            return;
         }
-    }
-
-    /// Apply an 8×8 gate directly to state amplitudes on three target qubits.
-    ///
-    /// For each group of 8 amplitudes where the three target qubits take all
-    /// combinations (000..111), apply the 8×8 matrix. O(2^n) per gate.
-    #[inline]
-    fn apply_three_qubit_direct(
-        state: &mut StateVector,
-        gate: &Operator,
-        q0: usize,
-        q1: usize,
-        q2: usize,
-    ) {
-        let n = state.num_qubits();
-        let elems = gate.elements();
-        let bit0 = 1 << (n - 1 - q0);
-        let bit1 = 1 << (n - 1 - q1);
-        let bit2 = 1 << (n - 1 - q2);
-        let mask = bit0 | bit1 | bit2;
-        let amps = state.amplitudes_mut();
-
-        for i in 0..amps.len() {
-            // Only process when all three target bits are 0
-            if i & mask != 0 {
-                continue;
-            }
-            // Build the 8 indices: iterate all combinations of the 3 target bits
-            let indices = [
-                i,
-                i | bit2,
-                i | bit1,
-                i | bit1 | bit2,
-                i | bit0,
-                i | bit0 | bit2,
-                i | bit0 | bit1,
-                i | bit0 | bit1 | bit2,
-            ];
-
-            let a: [(f64, f64); 8] = [
-                amps[indices[0]],
-                amps[indices[1]],
-                amps[indices[2]],
-                amps[indices[3]],
-                amps[indices[4]],
-                amps[indices[5]],
-                amps[indices[6]],
-                amps[indices[7]],
-            ];
-
-            for (out_idx, &target_i) in indices.iter().enumerate() {
-                let (mut re, mut im) = (0.0, 0.0);
-                for (in_idx, &(s_re, s_im)) in a.iter().enumerate() {
-                    let (m_re, m_im) = elems[out_idx * 8 + in_idx];
-                    re += m_re * s_re - m_im * s_im;
-                    im += m_re * s_im + m_im * s_re;
-                }
-                amps[target_i] = (re, im);
-            }
-        }
+        let bits = targets.map(|q| kernels::qubit_bit(n, q));
+        kernels::apply_indexed::<8>(amps, &bits, op.elements());
     }
 
     /// Execute the circuit with measurement, using provided random values.
@@ -832,301 +777,39 @@ impl Circuit {
         &self,
         random_values: &[f64],
     ) -> Result<(StateVector, Vec<(usize, usize)>)> {
-        self.execute_on_with_measurement(StateVector::zero(self.num_qubits), random_values)
+        self.execute_on_with_measurement(StateVector::try_zero(self.num_qubits)?, random_values)
     }
 
     /// Execute the circuit on a given state with measurement.
+    ///
+    /// Each measurement marker consumes the next value of `random_values`
+    /// (each in \[0, 1)).
+    #[tracing::instrument(level = "trace", target = "kana", skip_all, fields(num_qubits = self.num_qubits, gates = self.gates.len()))]
     pub fn execute_on_with_measurement(
         &self,
-        mut state: StateVector,
+        state: StateVector,
         random_values: &[f64],
     ) -> Result<(StateVector, Vec<(usize, usize)>)> {
-        if state.num_qubits() != self.num_qubits {
-            return Err(KanaError::DimensionMismatch {
-                expected: 1 << self.num_qubits,
-                got: state.dimension(),
-            });
-        }
-        let mut measurements = Vec::new();
-        let mut r_idx = 0;
-        for gate in &self.gates {
-            if gate.name == "M" {
-                let r = random_values.get(r_idx).copied().ok_or_else(|| {
-                    KanaError::InvalidParameter {
-                        reason: "not enough random values for measurements".into(),
-                    }
-                })?;
-                r_idx += 1;
-                let target = gate.targets[0];
-                let (bit, collapsed) = state.measure_qubit(target, r)?;
-                state = collapsed;
-                measurements.push((target, bit));
-            } else {
-                let op = gate.operator.as_ref().ok_or_else(|| {
-                    KanaError::InvalidParameter {
-                        reason: format!(
-                            "gate '{}' has no operator (deserialized circuits cannot be executed directly)",
-                            gate.name
-                        ),
-                    }
-                })?;
-                Self::apply_gate_direct(&mut state, op, &gate.targets, self)?;
-            }
-        }
-        Ok((state, measurements))
-    }
-
-    /// Expand a gate to the full n-qubit Hilbert space.
-    ///
-    /// For single-qubit gates: I ⊗ ... ⊗ U ⊗ ... ⊗ I
-    /// For two-qubit gates on adjacent qubits: I ⊗ ... ⊗ U₄ ⊗ ... ⊗ I
-    /// For two-qubit gates on non-adjacent qubits: uses SWAP routing.
-    fn expand_gate(&self, gate_op: &Operator, targets: &[usize]) -> Result<Operator> {
-        match targets.len() {
-            1 => self.expand_single_qubit_gate(gate_op, targets[0]),
-            2 => self.expand_two_qubit_gate(gate_op, targets[0], targets[1]),
-            3 => self.expand_three_qubit_gate(gate_op, targets),
-            _ => Err(KanaError::InvalidParameter {
-                reason: format!("{}-qubit gate expansion not supported", targets.len()),
-            }),
-        }
-    }
-
-    /// Expand a single-qubit gate: I ⊗ ... ⊗ U ⊗ ... ⊗ I.
-    fn expand_single_qubit_gate(&self, gate_op: &Operator, target: usize) -> Result<Operator> {
-        let mut full = Operator::identity(1);
-        for qubit in 0..self.num_qubits {
-            let op = if qubit == target {
-                gate_op.clone()
-            } else {
-                Operator::identity(2)
-            };
-            if qubit == 0 {
-                full = op;
-            } else {
-                full = full.tensor_product(&op);
-            }
-        }
-        Ok(full)
-    }
-
-    /// Expand a two-qubit gate to the full Hilbert space.
-    ///
-    /// If qubits are adjacent (|q1-q0| == 1), tensor directly.
-    /// Otherwise, SWAP-route to bring them adjacent, apply, then SWAP back.
-    fn expand_two_qubit_gate(&self, gate_op: &Operator, q0: usize, q1: usize) -> Result<Operator> {
-        let n = self.num_qubits;
-
-        // For adjacent qubits in natural order, direct tensor product
-        if q1 == q0 + 1 {
-            return self.expand_adjacent_two_qubit(gate_op, q0);
-        }
-
-        // For reversed adjacent qubits, apply SWAP before and after
-        if q0 == q1 + 1 {
-            let swap_full = self.expand_adjacent_two_qubit(&Operator::swap(), q1)?;
-            let gate_full = self.expand_adjacent_two_qubit(gate_op, q1)?;
-            let result = swap_full.multiply(&gate_full)?.multiply(&swap_full)?;
-            return Ok(result);
-        }
-
-        // For non-adjacent qubits, SWAP-route q1 next to q0, apply, then route back.
-        // Build chain of SWAPs to move q1 to position q0+1.
-        let (lo, hi) = if q0 < q1 { (q0, q1) } else { (q1, q0) };
-
-        // Move the higher qubit down to lo+1
-        let mut forward_swaps = Vec::new();
-        if q0 < q1 {
-            // Move q1 down: swap (hi-1,hi), (hi-2,hi-1), ... (lo+1,lo+2)
-            for pos in (lo + 1..hi).rev() {
-                forward_swaps.push(pos);
-            }
-        } else {
-            // Move q1 up: swap (lo,lo+1), (lo+1,lo+2), ... (hi-2,hi-1)
-            // Then the gate acts on (hi-1, hi) but we need q0=hi, q1 moved to hi-1
-            for pos in lo..hi - 1 {
-                forward_swaps.push(pos);
-            }
-        }
-
-        let mut full_op = Operator::identity(1 << n);
-
-        // Forward SWAPs
-        for &pos in &forward_swaps {
-            let swap_op = self.expand_adjacent_two_qubit(&Operator::swap(), pos)?;
-            full_op = swap_op.multiply(&full_op)?;
-        }
-
-        // Apply gate at adjacent position
-        let gate_pos = if q0 < q1 { q0 } else { hi - 1 };
-        let gate_full = self.expand_adjacent_two_qubit(gate_op, gate_pos)?;
-        full_op = gate_full.multiply(&full_op)?;
-
-        // Reverse SWAPs to restore qubit ordering
-        for &pos in forward_swaps.iter().rev() {
-            let swap_op = self.expand_adjacent_two_qubit(&Operator::swap(), pos)?;
-            full_op = swap_op.multiply(&full_op)?;
-        }
-
-        Ok(full_op)
-    }
-
-    /// Expand a 4×4 gate acting on adjacent qubits (pos, pos+1) into full space.
-    fn expand_adjacent_two_qubit(&self, gate_op: &Operator, pos: usize) -> Result<Operator> {
-        let mut full = Operator::identity(1);
-        let mut qubit = 0;
-        while qubit < self.num_qubits {
-            if qubit == pos {
-                if qubit == 0 {
-                    full = gate_op.clone();
-                } else {
-                    full = full.tensor_product(gate_op);
-                }
-                qubit += 2;
-            } else {
-                let id2 = Operator::identity(2);
-                if qubit == 0 {
-                    full = id2;
-                } else {
-                    full = full.tensor_product(&id2);
-                }
-                qubit += 1;
-            }
-        }
-        Ok(full)
-    }
-
-    /// Expand an 8×8 gate acting on adjacent qubits (pos, pos+1, pos+2) into full space.
-    fn expand_adjacent_three_qubit(&self, gate_op: &Operator, pos: usize) -> Result<Operator> {
-        let mut full = Operator::identity(1);
-        let mut qubit = 0;
-        while qubit < self.num_qubits {
-            if qubit == pos {
-                if qubit == 0 {
-                    full = gate_op.clone();
-                } else {
-                    full = full.tensor_product(gate_op);
-                }
-                qubit += 3;
-            } else {
-                let id2 = Operator::identity(2);
-                if qubit == 0 {
-                    full = id2;
-                } else {
-                    full = full.tensor_product(&id2);
-                }
-                qubit += 1;
-            }
-        }
-        Ok(full)
-    }
-
-    /// Expand a 3-qubit gate to the full Hilbert space via SWAP routing.
-    ///
-    /// Moves the three target qubits to adjacent positions, applies the gate,
-    /// then reverses the permutation.
-    fn expand_three_qubit_gate(&self, gate_op: &Operator, targets: &[usize]) -> Result<Operator> {
-        let n = self.num_qubits;
-        let t = [targets[0], targets[1], targets[2]];
-
-        // Track current positions of our logical qubits via a permutation map.
-        // perm[i] = where logical qubit i currently sits physically.
-        let mut perm: Vec<usize> = (0..n).collect();
-
-        let mut full_op = Operator::identity(1 << n);
-
-        // Helper: swap adjacent physical positions (p, p+1) and update perm
-        let apply_swap = |full: &mut Operator, perm: &mut Vec<usize>, p: usize| -> Result<()> {
-            let swap_full = self.expand_adjacent_two_qubit(&Operator::swap(), p)?;
-            *full = swap_full.multiply(full)?;
-            // Update perm: find which logical qubits are at positions p and p+1
-            for slot in perm.iter_mut() {
-                if *slot == p {
-                    *slot = p + 1;
-                } else if *slot == p + 1 {
-                    *slot = p;
-                }
-            }
-            Ok(())
-        };
-
-        // Move t[0] to some anchor position. We'll anchor at min(t[0], t[1], t[2]).
-        let anchor = *t.iter().min().unwrap();
-
-        // Move t[0] to anchor
-        while perm[t[0]] > anchor {
-            let p = perm[t[0]] - 1;
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-        while perm[t[0]] < anchor {
-            let p = perm[t[0]];
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-
-        // Move t[1] to anchor+1
-        while perm[t[1]] > anchor + 1 {
-            let p = perm[t[1]] - 1;
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-        while perm[t[1]] < anchor + 1 {
-            let p = perm[t[1]];
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-
-        // Move t[2] to anchor+2
-        while perm[t[2]] > anchor + 2 {
-            let p = perm[t[2]] - 1;
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-        while perm[t[2]] < anchor + 2 {
-            let p = perm[t[2]];
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-
-        // Apply the 3-qubit gate at (anchor, anchor+1, anchor+2)
-        let gate_full = self.expand_adjacent_three_qubit(gate_op, anchor)?;
-        full_op = gate_full.multiply(&full_op)?;
-
-        // Reverse: move qubits back to original positions.
-        // We need to restore perm to identity. Move in reverse order.
-        // Move t[2] back first, then t[1], then t[0].
-        let orig = [targets[0], targets[1], targets[2]];
-
-        while perm[t[2]] > orig[2] {
-            let p = perm[t[2]] - 1;
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-        while perm[t[2]] < orig[2] {
-            let p = perm[t[2]];
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-
-        while perm[t[1]] > orig[1] {
-            let p = perm[t[1]] - 1;
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-        while perm[t[1]] < orig[1] {
-            let p = perm[t[1]];
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-
-        while perm[t[0]] > orig[0] {
-            let p = perm[t[0]] - 1;
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-        while perm[t[0]] < orig[0] {
-            let p = perm[t[0]];
-            apply_swap(&mut full_op, &mut perm, p)?;
-        }
-
-        Ok(full_op)
+        self.run_measured(state, random_values)
     }
 
     /// Export the circuit as OpenQASM 2.0.
     ///
-    /// Produces a valid QASM 2.0 program using the standard `qelib1.inc`
-    /// gate library. Rotation gate angles are extracted from the operator
-    /// matrix where possible.
+    /// Produces a QASM 2.0 program using the standard `qelib1.inc` gate
+    /// library. Gates are exported from their operator matrices, not their
+    /// names:
+    /// - single-qubit gates as `id`/`h`/`x`/`y`/`z`/`s`/`sdg`/`t`/`tdg`,
+    ///   `rx`/`ry`/`rz`/`u1` when the matrix has that form, otherwise `u3(θ,φ,λ)`
+    ///   (global phase dropped, which is unobservable for an uncontrolled gate);
+    /// - two-qubit gates as `cx`/`cz`/`swap`, or for any controlled-U (control on
+    ///   either target) as `cu1(φ)` or `cu3(θ,φ,λ)` plus a `u1` on the control
+    ///   that restores U's global phase (which is observable when controlled);
+    /// - three-qubit gates as `ccx`/`cswap`.
+    ///
+    /// A gate with no `qelib1` equivalent short of full synthesis (a general
+    /// entangling 4×4 or 8×8 unitary), or a parameterized gate from a
+    /// deserialized circuit (whose matrix was not serialized), is written as a
+    /// `// unsupported` comment and logged at `warn`.
     ///
     /// ```text
     /// OPENQASM 2.0;
@@ -1138,115 +821,210 @@ impl Circuit {
     /// measure q[0] -> c[0];
     /// ```
     #[must_use]
+    #[tracing::instrument(level = "trace", target = "kana", skip_all, fields(gates = self.gates.len()))]
     pub fn to_qasm(&self) -> String {
         use fmt::Write;
         let mut out = String::new();
-        writeln!(out, "OPENQASM 2.0;").unwrap();
-        writeln!(out, "include \"qelib1.inc\";").unwrap();
-        writeln!(out, "qreg q[{}];", self.num_qubits).unwrap();
+        let _ = writeln!(out, "OPENQASM 2.0;");
+        let _ = writeln!(out, "include \"qelib1.inc\";");
+        let _ = writeln!(out, "qreg q[{}];", self.num_qubits);
 
         // Count measurements to size classical register
-        let n_meas = self.gates.iter().filter(|g| g.name == "M").count();
+        let n_meas = self.gates.iter().filter(|g| g.is_measurement()).count();
         if n_meas > 0 {
-            writeln!(out, "creg c[{n_meas}];").unwrap();
+            let _ = writeln!(out, "creg c[{n_meas}];");
         }
 
         let mut meas_idx = 0;
         for gate in &self.gates {
-            match gate.name.as_str() {
-                "H" => writeln!(out, "h q[{}];", gate.targets[0]).unwrap(),
-                "X" => writeln!(out, "x q[{}];", gate.targets[0]).unwrap(),
-                "Y" => writeln!(out, "y q[{}];", gate.targets[0]).unwrap(),
-                "Z" => writeln!(out, "z q[{}];", gate.targets[0]).unwrap(),
-                "S" => writeln!(out, "s q[{}];", gate.targets[0]).unwrap(),
-                "T" => writeln!(out, "t q[{}];", gate.targets[0]).unwrap(),
-                "Rx" => {
-                    let angle = Self::extract_rotation_angle(gate, 'x');
-                    writeln!(out, "rx({angle}) q[{}];", gate.targets[0]).unwrap();
-                }
-                "Ry" => {
-                    let angle = Self::extract_rotation_angle(gate, 'y');
-                    writeln!(out, "ry({angle}) q[{}];", gate.targets[0]).unwrap();
-                }
-                "Rz" => {
-                    let angle = Self::extract_rotation_angle(gate, 'z');
-                    writeln!(out, "rz({angle}) q[{}];", gate.targets[0]).unwrap();
-                }
-                "CNOT" => {
-                    writeln!(out, "cx q[{}], q[{}];", gate.targets[0], gate.targets[1]).unwrap();
-                }
-                "CZ" => {
-                    writeln!(out, "cz q[{}], q[{}];", gate.targets[0], gate.targets[1]).unwrap();
-                }
-                "SWAP" => {
-                    writeln!(out, "swap q[{}], q[{}];", gate.targets[0], gate.targets[1]).unwrap();
-                }
-                "CP" | "CU" => {
-                    // Controlled-phase / controlled-U: extract angle
-                    let angle = gate
-                        .operator
-                        .as_ref()
-                        .map(|op| {
-                            let e = op.elements();
-                            // CU[3,3] = e^(iθ), angle = atan2(im, re)
-                            e[15].1.atan2(e[15].0)
-                        })
-                        .unwrap_or(0.0);
-                    writeln!(
-                        out,
-                        "cu1({angle}) q[{}], q[{}];",
-                        gate.targets[0], gate.targets[1]
-                    )
-                    .unwrap();
-                }
-                "Toffoli" => {
-                    writeln!(
-                        out,
-                        "ccx q[{}], q[{}], q[{}];",
-                        gate.targets[0], gate.targets[1], gate.targets[2]
-                    )
-                    .unwrap();
-                }
-                "Fredkin" => {
-                    writeln!(
-                        out,
-                        "cswap q[{}], q[{}], q[{}];",
-                        gate.targets[0], gate.targets[1], gate.targets[2]
-                    )
-                    .unwrap();
-                }
-                "M" => {
-                    writeln!(out, "measure q[{}] -> c[{meas_idx}];", gate.targets[0]).unwrap();
-                    meas_idx += 1;
-                }
-                other => {
-                    // Custom/fused gate: emit as comment
-                    let targets: Vec<String> =
-                        gate.targets.iter().map(|t| format!("q[{t}]")).collect();
-                    writeln!(out, "// custom: {} {}", other, targets.join(", ")).unwrap();
-                }
+            if gate.is_measurement() {
+                let _ = writeln!(out, "measure q[{}] -> c[{meas_idx}];", gate.targets[0]);
+                meas_idx += 1;
+                continue;
+            }
+            let written = match (gate.targets.as_slice(), &gate.operator) {
+                (&[t], Some(op)) => qasm::single(&mut out, t, op),
+                (&[a, b], Some(op)) => qasm::two(&mut out, a, b, op),
+                (&[a, b, c], Some(op)) => qasm::three(&mut out, [a, b, c], op),
+                (targets, None) => qasm::by_name(&mut out, &gate.name, targets),
+                _ => false,
+            };
+            if !written {
+                let targets: Vec<String> = gate.targets.iter().map(|t| format!("q[{t}]")).collect();
+                let targets = targets.join(", ");
+                tracing::warn!(target: "kana", gate = %gate.name, %targets, "gate has no OpenQASM 2.0 equivalent");
+                let _ = writeln!(out, "// unsupported: {} {}", gate.name, targets);
             }
         }
         out
     }
+}
 
-    /// Extract a rotation angle from a gate operator.
-    fn extract_rotation_angle(gate: &Gate, axis: char) -> f64 {
-        gate.operator
-            .as_ref()
-            .map(|op| {
-                let e = op.elements();
-                match axis {
-                    // Rx: [[cos, -isin], [-isin, cos]] → angle = 2*acos(re[0,0])
-                    'x' => 2.0 * e[0].0.clamp(-1.0, 1.0).acos(),
-                    // Ry: [[cos, -sin], [sin, cos]] → angle = 2*acos(re[0,0])
-                    'y' => 2.0 * e[0].0.clamp(-1.0, 1.0).acos(),
-                    // Rz: [[e^(-iθ/2), 0], [0, e^(iθ/2)]] → angle = -2*arg(e[0,0])
-                    'z' => -2.0 * e[0].1.atan2(e[0].0),
-                    _ => 0.0,
-                }
-            })
-            .unwrap_or(0.0)
+/// OpenQASM 2.0 emission helpers. Each returns `false` if the gate could not
+/// be expressed in `qelib1.inc`.
+mod qasm {
+    use std::fmt::Write;
+
+    use crate::linalg::{self, C};
+    use crate::operator::Operator;
+
+    /// Tolerance for recognizing a standard gate matrix.
+    const MATCH_TOL: f64 = 1e-10;
+
+    fn approx_eq(a: &[C], b: &[C]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| (x.0 - y.0).abs() <= MATCH_TOL && (x.1 - y.1).abs() <= MATCH_TOL)
+    }
+
+    /// Wrap an angle into (−π, π].
+    fn wrap(angle: f64) -> f64 {
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let w = angle - two_pi * (angle / two_pi).round();
+        if w <= -std::f64::consts::PI {
+            w + two_pi
+        } else {
+            w
+        }
+    }
+
+    pub(super) fn single(out: &mut String, t: usize, op: &Operator) -> bool {
+        let e = op.elements();
+        let named = [
+            ("id", Operator::identity(2)),
+            ("h", Operator::hadamard()),
+            ("x", Operator::pauli_x()),
+            ("y", Operator::pauli_y()),
+            ("z", Operator::pauli_z()),
+            ("s", Operator::phase_s()),
+            ("sdg", Operator::phase_s().dagger()),
+            ("t", Operator::phase_t()),
+            ("tdg", Operator::phase_t().dagger()),
+        ];
+        if let Some((name, _)) = named.iter().find(|(_, m)| approx_eq(e, m.elements())) {
+            let _ = writeln!(out, "{name} q[{t}];");
+            return true;
+        }
+        // Parameterized forms, verified by rebuilding the matrix.
+        let rx = 2.0 * (-e[1].1).atan2(e[0].0);
+        let ry = 2.0 * e[2].0.atan2(e[0].0);
+        let rz = 2.0 * e[3].1.atan2(e[3].0);
+        let candidates = [
+            ("rx", rx, Operator::rx(rx)),
+            ("ry", ry, Operator::ry(ry)),
+            ("rz", rz, Operator::rz(rz)),
+            ("u1", rz / 2.0, Operator::phase(rz / 2.0)),
+        ];
+        if let Some((name, angle, _)) = candidates
+            .iter()
+            .find(|(_, _, m)| approx_eq(e, m.elements()))
+        {
+            let _ = writeln!(out, "{name}({angle}) q[{t}];");
+            return true;
+        }
+        match op.zyz_decomposition() {
+            Ok((_, beta, gamma, delta)) => {
+                let _ = writeln!(out, "u3({gamma},{beta},{delta}) q[{t}];");
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The 2×2 block U if `e` is |0⟩⟨0| ⊗ I + |1⟩⟨1| ⊗ U (control = first qubit).
+    fn controlled_block(e: &[C]) -> Option<[C; 4]> {
+        let id_block = [e[0], e[1], e[4], e[5]];
+        let zero_blocks = [e[2], e[3], e[6], e[7], e[8], e[9], e[12], e[13]];
+        let is_id = approx_eq(
+            &id_block,
+            &[linalg::ONE, linalg::ZERO, linalg::ZERO, linalg::ONE],
+        );
+        let is_zero = zero_blocks
+            .iter()
+            .all(|z| z.0.abs() <= MATCH_TOL && z.1.abs() <= MATCH_TOL);
+        (is_id && is_zero).then(|| [e[10], e[11], e[14], e[15]])
+    }
+
+    fn controlled(out: &mut String, c: usize, t: usize, u: [C; 4]) -> bool {
+        let Ok(u_op) = Operator::new(2, u.to_vec()) else {
+            return false;
+        };
+        if approx_eq(&u, Operator::pauli_x().elements()) {
+            let _ = writeln!(out, "cx q[{c}], q[{t}];");
+            return true;
+        }
+        if approx_eq(&u, Operator::pauli_z().elements()) {
+            let _ = writeln!(out, "cz q[{c}], q[{t}];");
+            return true;
+        }
+        let phi = u[3].1.atan2(u[3].0);
+        if approx_eq(&u, Operator::phase(phi).elements()) {
+            let _ = writeln!(out, "cu1({phi}) q[{c}], q[{t}];");
+            return true;
+        }
+        let Ok((alpha, beta, gamma, delta)) = u_op.zyz_decomposition() else {
+            return false;
+        };
+        // U = e^(iψ) U3(γ, β, δ) with ψ = α − (β+δ)/2; cu3 implements I ⊕ U3.
+        let _ = writeln!(out, "cu3({gamma},{beta},{delta}) q[{c}], q[{t}];");
+        let psi = wrap(alpha - (beta + delta) / 2.0);
+        if psi.abs() > MATCH_TOL {
+            let _ = writeln!(out, "u1({psi}) q[{c}];");
+        }
+        true
+    }
+
+    pub(super) fn two(out: &mut String, a: usize, b: usize, op: &Operator) -> bool {
+        let e = op.elements();
+        if approx_eq(e, Operator::swap().elements()) {
+            let _ = writeln!(out, "swap q[{a}], q[{b}];");
+            return true;
+        }
+        if let Some(u) = controlled_block(e) {
+            return controlled(out, a, b, u);
+        }
+        // Control on the second target: conjugate by SWAP.
+        let swap = [0, 2, 1, 3];
+        let swapped: Vec<C> = (0..16).map(|i| e[swap[i / 4] * 4 + swap[i % 4]]).collect();
+        if let Some(u) = controlled_block(&swapped) {
+            return controlled(out, b, a, u);
+        }
+        false
+    }
+
+    pub(super) fn three(out: &mut String, t: [usize; 3], op: &Operator) -> bool {
+        let e = op.elements();
+        let name = if approx_eq(e, Operator::toffoli().elements()) {
+            "ccx"
+        } else if approx_eq(e, Operator::fredkin().elements()) {
+            "cswap"
+        } else {
+            return false;
+        };
+        let _ = writeln!(out, "{name} q[{}], q[{}], q[{}];", t[0], t[1], t[2]);
+        true
+    }
+
+    /// Fixed gates of a deserialized circuit (no operator), by name.
+    pub(super) fn by_name(out: &mut String, name: &str, targets: &[usize]) -> bool {
+        let qasm_name = match (name, targets.len()) {
+            ("H", 1) => "h",
+            ("X", 1) => "x",
+            ("Y", 1) => "y",
+            ("Z", 1) => "z",
+            ("S", 1) => "s",
+            ("T", 1) => "t",
+            ("CNOT", 2) => "cx",
+            ("CZ", 2) => "cz",
+            ("SWAP", 2) => "swap",
+            ("Toffoli", 3) => "ccx",
+            ("Fredkin", 3) => "cswap",
+            _ => return false,
+        };
+        let args: Vec<String> = targets.iter().map(|t| format!("q[{t}]")).collect();
+        let _ = writeln!(out, "{qasm_name} {};", args.join(", "));
+        true
     }
 }
 
@@ -1266,89 +1044,83 @@ impl fmt::Display for Circuit {
             return Ok(());
         }
 
-        // Build columns: each gate is one column
-        let mut columns: Vec<Vec<String>> = Vec::new();
+        // Build columns: each gate is one column of per-qubit labels.
+        let mut columns: Vec<Vec<String>> = Vec::with_capacity(self.gates.len());
 
         for gate in &self.gates {
             let mut col = vec!["──".to_string(); self.num_qubits];
+            let mut set = |q: usize, label: &str| {
+                if let Some(slot) = col.get_mut(q) {
+                    *slot = label.to_string();
+                }
+            };
 
-            match gate.targets.len() {
-                1 => {
-                    let t = gate.targets[0];
-                    col[t] = match gate.name.as_str() {
-                        "M" => "M─".to_string(),
-                        name => name.to_string(),
+            match *gate.targets.as_slice() {
+                [t] => {
+                    set(
+                        t,
+                        if gate.is_measurement() {
+                            "M─"
+                        } else {
+                            &gate.name
+                        },
+                    );
+                }
+                [q0, q1] => {
+                    let (a, b) = match gate.name.as_str() {
+                        "CNOT" => ("●─", "X─"),
+                        "CZ" => ("●─", "●─"),
+                        "SWAP" => ("×─", "×─"),
+                        "CU" => ("●─", "U─"),
+                        name => (name, name),
                     };
+                    set(q0, a);
+                    set(q1, b);
                 }
-                2 => {
-                    let (q0, q1) = (gate.targets[0], gate.targets[1]);
-                    let (lo, hi) = if q0 < q1 { (q0, q1) } else { (q1, q0) };
-                    match gate.name.as_str() {
-                        "CNOT" => {
-                            col[gate.targets[0]] = "●─".to_string();
-                            col[gate.targets[1]] = "X─".to_string();
-                        }
-                        "CZ" => {
-                            col[gate.targets[0]] = "●─".to_string();
-                            col[gate.targets[1]] = "●─".to_string();
-                        }
-                        "SWAP" => {
-                            col[gate.targets[0]] = "×─".to_string();
-                            col[gate.targets[1]] = "×─".to_string();
-                        }
-                        "CU" => {
-                            col[gate.targets[0]] = "●─".to_string();
-                            col[gate.targets[1]] = "U─".to_string();
-                        }
-                        name => {
-                            col[gate.targets[0]] = name.to_string();
-                            col[gate.targets[1]] = name.to_string();
-                        }
-                    }
-                    // Draw vertical connections
-                    for slot in col.iter_mut().take(hi).skip(lo + 1) {
-                        *slot = "│─".to_string();
-                    }
-                }
-                3 => {
-                    let targets = &gate.targets;
-                    let lo = *targets.iter().min().unwrap();
-                    let hi = *targets.iter().max().unwrap();
-                    match gate.name.as_str() {
-                        "Toffoli" => {
-                            col[targets[0]] = "●─".to_string();
-                            col[targets[1]] = "●─".to_string();
-                            col[targets[2]] = "X─".to_string();
-                        }
-                        "Fredkin" => {
-                            col[targets[0]] = "●─".to_string();
-                            col[targets[1]] = "×─".to_string();
-                            col[targets[2]] = "×─".to_string();
-                        }
-                        name => {
-                            for &t in targets {
-                                col[t] = name.to_string();
-                            }
-                        }
-                    }
-                    for (q, slot) in col.iter_mut().enumerate().take(hi).skip(lo + 1) {
-                        if !targets.contains(&q) {
-                            *slot = "│─".to_string();
-                        }
-                    }
+                [q0, q1, q2] => {
+                    let labels = match gate.name.as_str() {
+                        "Toffoli" => ["●─", "●─", "X─"],
+                        "Fredkin" => ["●─", "×─", "×─"],
+                        name => [name, name, name],
+                    };
+                    set(q0, labels[0]);
+                    set(q1, labels[1]);
+                    set(q2, labels[2]);
                 }
                 _ => {}
             }
+            // Draw vertical connections between the outermost targets.
+            if gate.targets.len() > 1 {
+                let lo = gate.targets.iter().copied().min().unwrap_or(0);
+                let hi = gate.targets.iter().copied().max().unwrap_or(0);
+                for (q, slot) in col.iter_mut().enumerate().take(hi).skip(lo + 1) {
+                    if !gate.targets.contains(&q) {
+                        *slot = "│─".to_string();
+                    }
+                }
+            }
             columns.push(col);
         }
+
+        // Pad every label in a column to the widest one so columns line up.
+        let widths: Vec<usize> = columns
+            .iter()
+            .map(|col| {
+                col.iter()
+                    .map(|l| l.chars().count())
+                    .max()
+                    .unwrap_or(2)
+                    .max(2)
+            })
+            .collect();
 
         // Determine label width for alignment
         let label_width = format!("q{}:", self.num_qubits - 1).len();
 
         for q in 0..self.num_qubits {
             write!(f, "{:>width$} ─", format!("q{q}:"), width = label_width)?;
-            for col in &columns {
-                write!(f, "{:─<2}─", col[q])?;
+            for (col, &w) in columns.iter().zip(&widths) {
+                write!(f, "{:─<w$}─", col[q])?;
             }
             if q < self.num_qubits - 1 {
                 writeln!(f)?;
@@ -1853,12 +1625,376 @@ mod tests {
     }
 
     #[test]
-    fn test_qasm_fused_gate_as_comment() {
+    fn test_qasm_fused_gate_exports_u3() {
+        // H then T fuses to T·H, which is not a single-axis rotation.
+        let mut c = Circuit::new(1);
+        c.hadamard(0).unwrap();
+        c.phase_t(0).unwrap();
+        let opt = c.optimize();
+        assert_eq!(opt.num_gates(), 1);
+        let qasm = opt.to_qasm();
+        assert!(!qasm.contains("unsupported"), "{qasm}");
+        let [theta, phi, lambda] = angles(&qasm, "u3(", 0);
+        // u3(θ,φ,λ) = Rz(φ)Ry(θ)Rz(λ) up to global phase; must equal T·H.
+        let expected = Operator::phase_t().multiply(&Operator::hadamard()).unwrap();
+        assert!(equal_up_to_phase(
+            &Operator::from_zyz(0.0, phi, theta, lambda),
+            &expected
+        ));
+
+        // H then Z fuses to Z·H = Ry(−π/2) exactly.
         let mut c = Circuit::new(1);
         c.hadamard(0).unwrap();
         c.pauli_z(0).unwrap();
+        let qasm = c.optimize().to_qasm();
+        let [angle] = angles(&qasm, "ry(", 0);
+        assert!(
+            (angle + std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+            "{qasm}"
+        );
+    }
+
+    /// Parse the comma-separated angles after `prefix` on the `nth` matching line.
+    fn angles<const K: usize>(qasm: &str, prefix: &str, nth: usize) -> [f64; K] {
+        let line = qasm
+            .lines()
+            .filter(|l| l.starts_with(prefix))
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no '{prefix}' line in:\n{qasm}"));
+        let inner = &line[prefix.len()..line.find(')').unwrap()];
+        let v: Vec<f64> = inner
+            .split(',')
+            .map(|x| x.trim().parse().unwrap())
+            .collect();
+        std::array::from_fn(|i| v[i])
+    }
+
+    /// |Tr(A†B)| = dim ⇔ A = e^{iφ}B for unitaries.
+    fn equal_up_to_phase(a: &Operator, b: &Operator) -> bool {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (x, y) in a.elements().iter().zip(b.elements()) {
+            re += x.0 * y.0 + x.1 * y.1;
+            im += x.0 * y.1 - x.1 * y.0;
+        }
+        (re.hypot(im) - a.dim() as f64).abs() < 1e-10
+    }
+
+    #[test]
+    fn test_qasm_rotation_angles_keep_their_sign() {
+        let mut c = Circuit::new(1);
+        c.rx(0, -0.5).unwrap();
+        c.ry(0, -1.2).unwrap();
+        c.rz(0, -2.0).unwrap();
+        c.rx(0, 3.5).unwrap();
+        let qasm = c.to_qasm();
+        assert!(
+            (angles::<1>(&qasm, "rx(", 0)[0] + 0.5).abs() < 1e-12,
+            "{qasm}"
+        );
+        assert!(
+            (angles::<1>(&qasm, "ry(", 0)[0] + 1.2).abs() < 1e-12,
+            "{qasm}"
+        );
+        assert!(
+            (angles::<1>(&qasm, "rz(", 0)[0] + 2.0).abs() < 1e-12,
+            "{qasm}"
+        );
+        assert!(
+            (angles::<1>(&qasm, "rx(", 1)[0] - 3.5).abs() < 1e-12,
+            "{qasm}"
+        );
+    }
+
+    #[test]
+    fn test_qasm_uses_matrix_not_name() {
+        let mut c = Circuit::new(2);
+        c.add_gate("H", 0, Operator::pauli_x()).unwrap(); // mislabeled
+        c.add_gate("MyS", 1, Operator::phase_s().dagger()).unwrap();
+        let qasm = c.to_qasm();
+        assert!(qasm.contains("x q[0];"), "{qasm}");
+        assert!(!qasm.contains("h q[0];"), "{qasm}");
+        assert!(qasm.contains("sdg q[1];"), "{qasm}");
+    }
+
+    #[test]
+    fn test_qasm_controlled_gates() {
+        let mut c = Circuit::new(2);
+        c.controlled_u(0, 1, &Operator::pauli_x()).unwrap();
+        let qasm = c.to_qasm();
+        assert!(
+            qasm.contains("cx q[0], q[1];"),
+            "CU(X) must be a CNOT:\n{qasm}"
+        );
+
+        // Control on the second target: CNOT with control q1, target q0.
+        let rev = Operator::swap()
+            .multiply(&Operator::cnot())
+            .unwrap()
+            .multiply(&Operator::swap())
+            .unwrap();
+        let mut c = Circuit::new(2);
+        c.add_two_qubit_gate("RevCNOT", [0, 1], rev).unwrap();
+        assert!(c.to_qasm().contains("cx q[1], q[0];"));
+
+        // General controlled-U keeps U's global phase via u1 on the control.
+        let u = Operator::from_zyz(0.4, 0.3, 1.1, -0.7);
+        let mut c = Circuit::new(2);
+        c.controlled_u(0, 1, &u).unwrap();
+        let qasm = c.to_qasm();
+        let [theta, phi, lambda] = angles(&qasm, "cu3(", 0);
+        let [psi] = angles(&qasm, "u1(", 0);
+        // Rebuild I ⊕ e^{iψ}·U3(θ,φ,λ), with U3 = e^{i(φ+λ)/2} Rz(φ)Ry(θ)Rz(λ).
+        let rebuilt = Operator::from_zyz(psi + (phi + lambda) / 2.0, phi, theta, lambda);
+        for (x, y) in rebuilt.elements().iter().zip(u.elements()) {
+            assert!(
+                (x.0 - y.0).abs() < 1e-10 && (x.1 - y.1).abs() < 1e-10,
+                "{qasm}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_qasm_unsupported_and_deserialized() {
+        // √SWAP has no qelib1 equivalent without synthesis.
+        let half = (0.5, 0.5);
+        let half_c = (0.5, -0.5);
+        let sqrt_swap = Operator::new(
+            4,
+            vec![
+                (1.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                half,
+                half_c,
+                (0.0, 0.0),
+                (0.0, 0.0),
+                half_c,
+                half,
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (1.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let mut c = Circuit::new(2);
+        c.add_two_qubit_gate("SQSWAP", [0, 1], sqrt_swap).unwrap();
+        assert!(c.to_qasm().contains("// unsupported: SQSWAP q[0], q[1]"));
+
+        // Deserialized circuits keep fixed gates; rotation angles are lost.
+        let mut c = Circuit::new(2);
+        c.hadamard(0).unwrap();
+        c.cnot(0, 1).unwrap();
+        c.rx(1, 0.3).unwrap();
+        c.measure(1).unwrap();
+        let back: Circuit = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        let qasm = back.to_qasm();
+        assert!(qasm.contains("h q[0];"), "{qasm}");
+        assert!(qasm.contains("cx q[0], q[1];"), "{qasm}");
+        assert!(qasm.contains("// unsupported: Rx q[1]"), "{qasm}");
+        assert!(qasm.contains("measure q[1] -> c[0];"), "{qasm}");
+    }
+
+    #[test]
+    fn test_circuit_deserialize_validates_targets() {
+        let bad = r#"{"num_qubits":2,"gates":[{"name":"H","targets":[5]}]}"#;
+        assert!(serde_json::from_str::<Circuit>(bad).is_err());
+        let bad = r#"{"num_qubits":2,"gates":[{"name":"M","targets":[0,1]}]}"#;
+        assert!(serde_json::from_str::<Circuit>(bad).is_err());
+        let bad = r#"{"num_qubits":2,"gates":[{"name":"CNOT","targets":[1,1]}]}"#;
+        assert!(serde_json::from_str::<Circuit>(bad).is_err());
+        let bad = r#"{"num_qubits":2,"gates":[{"name":"X","targets":[]}]}"#;
+        assert!(serde_json::from_str::<Circuit>(bad).is_err());
+        let ok = r#"{"num_qubits":2,"gates":[{"name":"M","targets":[1]}]}"#;
+        let c: Circuit = serde_json::from_str(ok).unwrap();
+        assert_eq!(c.num_gates(), 1);
+        // A deserialized circuit with a gate cannot be executed.
+        let c: Circuit =
+            serde_json::from_str(r#"{"num_qubits":1,"gates":[{"name":"H","targets":[0]}]}"#)
+                .unwrap();
+        assert!(c.execute().is_err());
+    }
+
+    /// Multi-controlled Z on 4 data qubits using ancilla qubit 4.
+    fn mcz4(c: &mut Circuit, q: &[usize]) {
+        c.hadamard(q[3]).unwrap();
+        c.toffoli(q[0], q[1], 4).unwrap();
+        c.toffoli(q[2], 4, q[3]).unwrap();
+        c.toffoli(q[0], q[1], 4).unwrap();
+        c.hadamard(q[3]).unwrap();
+    }
+
+    #[test]
+    fn test_grover_4_qubits_finds_marked_state() {
+        // Mark |1011⟩: X on the 0 bits, multi-controlled Z, X back.
+        let marked = [1usize, 0, 1, 1];
+        let c = Circuit::grover(4, 3, |c, q| {
+            for (i, &b) in marked.iter().enumerate() {
+                if b == 0 {
+                    c.pauli_x(q[i]).unwrap();
+                }
+            }
+            mcz4(c, q);
+            for (i, &b) in marked.iter().enumerate() {
+                if b == 0 {
+                    c.pauli_x(q[i]).unwrap();
+                }
+            }
+        });
+        assert_eq!(c.num_qubits(), 5); // 4 data + 1 ancilla
+        let state = c.execute().unwrap();
+        // |1011⟩ data, ancilla |0⟩ → index 0b10110
+        let p = state.probability(0b10110).unwrap();
+        assert!(p > 0.95, "P(marked) = {p}");
+    }
+
+    #[test]
+    fn test_grover_ancillas_return_to_zero() {
+        for n in 4..=6 {
+            let c = Circuit::grover(n, 1, |c, q| c.pauli_z(q[0]).unwrap());
+            assert_eq!(c.num_qubits(), n + n - 3);
+            let state = c.execute().unwrap();
+            let ancilla_mask = (1usize << (n - 3)) - 1; // ancillas are the low bits
+            let clean: f64 = state
+                .probabilities()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i & ancilla_mask == 0)
+                .map(|(_, p)| p)
+                .sum();
+            assert!(
+                (clean - 1.0).abs() < 1e-10,
+                "n={n}: ancilla population {clean}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_grover_zero_qubits_is_empty() {
+        let c = Circuit::grover(0, 3, |_, _| panic!("oracle must not be called"));
+        assert_eq!(c.num_qubits(), 0);
+        assert_eq!(c.num_gates(), 0);
+    }
+
+    #[test]
+    fn test_execute_rejects_invalid_qubit_counts() {
+        assert!(Circuit::new(0).execute().is_err());
+        assert!(Circuit::new(29).execute().is_err());
+        assert!(Circuit::new(0).execute_with_measurement(&[]).is_err());
+    }
+
+    #[test]
+    fn test_add_gate_validation() {
+        let mut c = Circuit::new(2);
+        assert!(c.add_gate("M", 0, Operator::pauli_x()).is_err());
+        assert!(c.add_gate("U", 0, Operator::cnot()).is_err());
+        assert!(
+            c.add_two_qubit_gate("U", [0, 1], Operator::hadamard())
+                .is_err()
+        );
+        assert!(c.add_two_qubit_gate("M", [0, 1], Operator::cnot()).is_err());
+        assert_eq!(c.num_gates(), 0);
+    }
+
+    #[test]
+    fn test_qft_is_the_dft() {
+        let n = 3;
+        let dim = 1usize << n;
+        for j in 0..dim {
+            let mut amps = vec![(0.0, 0.0); dim];
+            amps[j] = (1.0, 0.0);
+            let out = Circuit::qft(n)
+                .execute_on(StateVector::new(amps).unwrap())
+                .unwrap();
+            for k in 0..dim {
+                let angle = 2.0 * std::f64::consts::PI * (j * k) as f64 / dim as f64;
+                let s = 1.0 / (dim as f64).sqrt();
+                let (re, im) = out.amplitude(k).unwrap();
+                assert!(
+                    (re - s * angle.cos()).abs() < 1e-12 && (im - s * angle.sin()).abs() < 1e-12,
+                    "j={j} k={k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_optimize_checks_operators_not_names() {
+        // Two "H"-named gates that are really Rx(0.3): must fuse, not cancel.
+        let mut c = Circuit::new(1);
+        c.add_gate("H", 0, Operator::rx(0.3)).unwrap();
+        c.add_gate("H", 0, Operator::rx(0.3)).unwrap();
         let opt = c.optimize();
-        let qasm = opt.to_qasm();
-        assert!(qasm.contains("// custom:"));
+        assert_eq!(opt.num_gates(), 1);
+        let a = c.execute().unwrap();
+        let b = opt.execute().unwrap();
+        for (x, y) in a.amplitudes().iter().zip(b.amplitudes()) {
+            assert!((x.0 - y.0).abs() < 1e-12 && (x.1 - y.1).abs() < 1e-12);
+        }
+
+        // Inverse pairs cancel whatever their names.
+        let mut c = Circuit::new(2);
+        c.phase_s(0).unwrap();
+        c.add_gate("Sdg", 0, Operator::phase_s().dagger()).unwrap();
+        c.add_two_qubit_gate("CP", [0, 1], Operator::controlled_phase(0.7))
+            .unwrap();
+        c.add_two_qubit_gate("CP", [0, 1], Operator::controlled_phase(-0.7))
+            .unwrap();
+        assert_eq!(c.optimize().num_gates(), 0);
+
+        // Same name, different 2-qubit operators: kept.
+        let mut c = Circuit::new(2);
+        c.add_two_qubit_gate("CNOT", [0, 1], Operator::cz())
+            .unwrap();
+        c.cnot(0, 1).unwrap();
+        assert_eq!(c.optimize().num_gates(), 2);
+    }
+
+    #[test]
+    fn test_optimize_long_runs() {
+        let mut c = Circuit::new(1);
+        for i in 0..5000 {
+            c.rz(0, 0.001 * i as f64).unwrap();
+        }
+        let opt = c.optimize();
+        assert_eq!(opt.num_gates(), 1);
+        let a = c.execute().unwrap();
+        let b = opt.execute().unwrap();
+        let (re, im) = a.inner_product(&b).unwrap();
+        assert!((re.hypot(im) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_display_aligns_columns() {
+        let mut c = Circuit::new(3);
+        c.rx(0, 0.1).unwrap();
+        c.hadamard(1).unwrap();
+        c.pauli_x(1).unwrap();
+        let c = c.optimize(); // q1 label becomes "H+X"
+        c.to_string();
+        let mut c2 = c.clone();
+        c2.toffoli(0, 1, 2).unwrap();
+        c2.add_three_qubit_gate("CCZ3", [2, 0, 1], Operator::toffoli())
+            .unwrap();
+        for circuit in [&c, &c2] {
+            let text = circuit.to_string();
+            let widths: Vec<usize> = text.lines().map(|l| l.chars().count()).collect();
+            assert!(widths.windows(2).all(|w| w[0] == w[1]), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_measurement_marker_skipped_by_execute() {
+        let mut c = Circuit::new(1);
+        c.hadamard(0).unwrap();
+        c.measure(0).unwrap();
+        let s = c.execute().unwrap();
+        assert!((s.probability(0).unwrap() - 0.5).abs() < 1e-12);
+        let (s, m) = c.execute_with_measurement(&[0.9]).unwrap();
+        assert_eq!(m, vec![(0, 1)]);
+        assert!((s.probability(1).unwrap() - 1.0).abs() < 1e-12);
     }
 }

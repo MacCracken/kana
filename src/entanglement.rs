@@ -6,13 +6,23 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KanaError, Result};
+use crate::linalg::{self, C};
 use crate::state::NORM_TOLERANCE;
+
+/// `a × b` for subsystem dimensions, as an error on overflow.
+fn checked_dim(a: usize, b: usize) -> Result<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| KanaError::invalid(format!("dimension {a} × {b} overflows")))
+}
 
 /// Density matrix ρ for a quantum system.
 ///
 /// For pure states: ρ = |ψ⟩⟨ψ|
 /// For mixed states: ρ = Σ pᵢ |ψᵢ⟩⟨ψᵢ|
+///
+/// Deserialization runs the same checks as [`DensityMatrix::new`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "DensityMatrixRepr")]
 pub struct DensityMatrix {
     /// Matrix elements in row-major order as (re, im) pairs.
     elements: Vec<(f64, f64)>,
@@ -20,14 +30,41 @@ pub struct DensityMatrix {
     dim: usize,
 }
 
+/// Unvalidated serialized form of [`DensityMatrix`].
+#[derive(Deserialize)]
+struct DensityMatrixRepr {
+    elements: Vec<(f64, f64)>,
+    dim: usize,
+}
+
+impl TryFrom<DensityMatrixRepr> for DensityMatrix {
+    type Error = KanaError;
+
+    fn try_from(repr: DensityMatrixRepr) -> Result<Self> {
+        Self::new(repr.dim, repr.elements)
+    }
+}
+
 impl DensityMatrix {
     /// Create a density matrix from raw elements.
+    ///
+    /// Checks the shape (`elements.len() == dim²`) and that every element is
+    /// finite. Use [`validate`](Self::validate) to also check Hermiticity,
+    /// unit trace and positivity.
     pub fn new(dim: usize, elements: Vec<(f64, f64)>) -> Result<Self> {
-        if elements.len() != dim * dim {
-            return Err(KanaError::DimensionMismatch {
-                expected: dim * dim,
-                got: elements.len(),
-            });
+        let expected = checked_dim(dim, dim)?;
+        if elements.len() != expected {
+            return Err(KanaError::dimension_mismatch(expected, elements.len()));
+        }
+        if let Some(i) = elements
+            .iter()
+            .position(|(re, im)| !re.is_finite() || !im.is_finite())
+        {
+            return Err(KanaError::invalid(format!(
+                "density matrix element ({}, {}) is not finite",
+                i / dim,
+                i % dim
+            )));
         }
         Ok(Self { elements, dim })
     }
@@ -37,10 +74,8 @@ impl DensityMatrix {
     pub fn from_pure_state(amplitudes: &[(f64, f64)]) -> Self {
         let dim = amplitudes.len();
         let mut elements = vec![(0.0, 0.0); dim * dim];
-        for i in 0..dim {
-            let (a_re, a_im) = amplitudes[i];
-            for j in 0..dim {
-                let (b_re, b_im) = amplitudes[j];
+        for (i, &(a_re, a_im)) in amplitudes.iter().enumerate() {
+            for (j, &(b_re, b_im)) in amplitudes.iter().enumerate() {
                 // |ψ⟩⟨ψ| element = αᵢ × conj(αⱼ)
                 elements[i * dim + j] = (a_re * b_re + a_im * b_im, a_im * b_re - a_re * b_im);
             }
@@ -67,7 +102,7 @@ impl DensityMatrix {
     #[must_use]
     pub fn element(&self, row: usize, col: usize) -> Option<(f64, f64)> {
         if row < self.dim && col < self.dim {
-            Some(self.elements[row * self.dim + col])
+            self.elements.get(row * self.dim + col).copied()
         } else {
             None
         }
@@ -92,164 +127,73 @@ impl DensityMatrix {
     /// Returns `Ok(())` if valid, or a descriptive error.
     pub fn validate(&self) -> Result<()> {
         let n = self.dim;
-        // Hermiticity: ρ[i,j] = conj(ρ[j,i])
+        // Hermiticity: ρ[i,j] = conj(ρ[j,i]) (diagonal entries real)
         for i in 0..n {
-            for j in (i + 1)..n {
+            for j in i..n {
                 let (re_ij, im_ij) = self.elements[i * n + j];
                 let (re_ji, im_ji) = self.elements[j * n + i];
-                if (re_ij - re_ji).abs() > NORM_TOLERANCE || (im_ij + im_ji).abs() > NORM_TOLERANCE
+                if !((re_ij - re_ji).abs() <= NORM_TOLERANCE
+                    && (im_ij + im_ji).abs() <= NORM_TOLERANCE)
                 {
-                    return Err(KanaError::InvalidParameter {
-                        reason: format!(
-                            "not Hermitian at ({i},{j}): ({re_ij},{im_ij}) vs conj ({re_ji},{im_ji})"
-                        ),
-                    });
+                    return Err(KanaError::invalid(format!(
+                        "not Hermitian at ({i},{j}): ({re_ij},{im_ij}) vs conj ({re_ji},{im_ji})"
+                    )));
                 }
             }
         }
         // Trace = 1
         let (tr_re, tr_im) = self.trace();
-        if (tr_re - 1.0).abs() > NORM_TOLERANCE || tr_im.abs() > NORM_TOLERANCE {
-            return Err(KanaError::InvalidParameter {
-                reason: format!("trace = ({tr_re}, {tr_im}), expected (1, 0)"),
-            });
+        if !((tr_re - 1.0).abs() <= NORM_TOLERANCE && tr_im.abs() <= NORM_TOLERANCE) {
+            return Err(KanaError::invalid(format!(
+                "trace = ({tr_re}, {tr_im}), expected (1, 0)"
+            )));
         }
         // Positive semi-definite: all eigenvalues ≥ 0
         let evals = self.hermitian_eigenvalues();
         for (i, &e) in evals.iter().enumerate() {
-            if e < -NORM_TOLERANCE {
-                return Err(KanaError::InvalidParameter {
-                    reason: format!("eigenvalue {i} = {e} < 0 (not positive semi-definite)"),
-                });
+            if e.is_nan() || e < -NORM_TOLERANCE {
+                return Err(KanaError::invalid(format!(
+                    "eigenvalue {i} = {e} < 0 (not positive semi-definite)"
+                )));
             }
         }
         Ok(())
     }
 
     /// Purity Tr(ρ²): 1.0 for pure states, < 1.0 for mixed states.
+    ///
+    /// Computed as Σᵢⱼ |ρᵢⱼ|², which equals Tr(ρ²) for Hermitian ρ.
     #[must_use]
     pub fn purity(&self) -> f64 {
-        // Tr(ρ²) = Σᵢⱼ |ρᵢⱼ|²
         self.elements.iter().map(|(re, im)| re * re + im * im).sum()
     }
 
     /// Von Neumann entropy S = −Tr(ρ log₂ ρ).
     ///
     /// For a pure state, S = 0. For a maximally mixed n-qubit state, S = n.
-    /// Computes eigenvalues of the Hermitian density matrix via QR iteration.
+    /// Computed from the eigenvalues of the Hermitian density matrix.
     #[must_use]
     pub fn von_neumann_entropy(&self) -> f64 {
-        let eigenvalues = self.hermitian_eigenvalues();
-        let mut s = 0.0;
-        for &l in &eigenvalues {
-            if l > 1e-15 {
-                s -= l * l.log2();
-            }
-        }
-        s
+        entropy_of(&self.hermitian_eigenvalues())
     }
 
-    /// Compute real eigenvalues of this Hermitian density matrix.
+    /// Compute the real eigenvalues of this Hermitian density matrix, in
+    /// decreasing order.
     ///
-    /// Uses the Jacobi eigenvalue algorithm on the 2n×2n real symmetric
-    /// embedding of the Hermitian matrix, which correctly handles complex
-    /// off-diagonal elements.
+    /// Uses the cyclic complex Jacobi method on the Hermitian part of the
+    /// matrix. Each eigenvalue is accurate to about ε·‖ρ‖_F.
     #[must_use]
+    #[tracing::instrument(level = "trace", target = "kana", skip_all, fields(dim = self.dim))]
     pub fn hermitian_eigenvalues(&self) -> Vec<f64> {
-        let n = self.dim;
-
-        // Build the 2n×2n real symmetric embedding:
-        // M = [[Re(H), -Im(H)], [Im(H), Re(H)]]
-        // Eigenvalues of M are eigenvalues of H, each appearing twice.
-        let n2 = 2 * n;
-        let mut a: Vec<f64> = vec![0.0; n2 * n2];
-        for i in 0..n {
-            for j in 0..n {
-                let (re, im) = self.elements[i * n + j];
-                // Top-left: Re(H)
-                a[i * n2 + j] = re;
-                // Top-right: -Im(H)
-                a[i * n2 + (n + j)] = -im;
-                // Bottom-left: Im(H)
-                a[(n + i) * n2 + j] = im;
-                // Bottom-right: Re(H)
-                a[(n + i) * n2 + (n + j)] = re;
-            }
-        }
-        let n_jacobi = n2;
-
-        // Jacobi eigenvalue algorithm on the 2n×2n real symmetric matrix.
-        for _ in 0..n_jacobi * n_jacobi * 100 {
-            // Find largest off-diagonal element
-            let mut max_val = 0.0_f64;
-            let mut p = 0;
-            let mut q = 1;
-            for i in 0..n_jacobi {
-                for j in (i + 1)..n_jacobi {
-                    let v = a[i * n_jacobi + j].abs();
-                    if v > max_val {
-                        max_val = v;
-                        p = i;
-                        q = j;
-                    }
-                }
-            }
-
-            if max_val < NORM_TOLERANCE {
-                break;
-            }
-
-            // Compute rotation angle
-            let app = a[p * n_jacobi + p];
-            let aqq = a[q * n_jacobi + q];
-            let apq = a[p * n_jacobi + q];
-
-            let (cos, sin) = if (app - aqq).abs() < NORM_TOLERANCE {
-                let s = std::f64::consts::FRAC_1_SQRT_2;
-                (s, apq.signum() * s)
-            } else {
-                let tau = (aqq - app) / (2.0 * apq);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                (c, t * c)
-            };
-
-            // Apply Jacobi rotation in-place: A' = J^T A J
-            for i in 0..n_jacobi {
-                if i != p && i != q {
-                    let aip = a[i * n_jacobi + p];
-                    let aiq = a[i * n_jacobi + q];
-                    a[i * n_jacobi + p] = cos * aip - sin * aiq;
-                    a[p * n_jacobi + i] = a[i * n_jacobi + p];
-                    a[i * n_jacobi + q] = sin * aip + cos * aiq;
-                    a[q * n_jacobi + i] = a[i * n_jacobi + q];
-                }
-            }
-
-            a[p * n_jacobi + p] = cos * cos * app - 2.0 * sin * cos * apq + sin * sin * aqq;
-            a[q * n_jacobi + q] = sin * sin * app + 2.0 * sin * cos * apq + cos * cos * aqq;
-            a[p * n_jacobi + q] = 0.0;
-            a[q * n_jacobi + p] = 0.0;
-        }
-
-        // Extract eigenvalues from 2n×2n diagonal. Each eigenvalue appears twice.
-        // Collect all diagonal values, sort, deduplicate by pairing.
-        let mut all_evals: Vec<f64> = (0..n_jacobi).map(|i| a[i * n_jacobi + i]).collect();
-        all_evals.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-        // Take every other eigenvalue (each appears twice in the 2n×2n embedding)
-        all_evals.iter().step_by(2).copied().collect()
+        linalg::hermitian_eigen(&self.elements, self.dim, false).values
     }
 
     /// Partial trace over subsystem B for a bipartite system A⊗B.
     ///
     /// Returns the reduced density matrix for subsystem A.
     pub fn partial_trace_b(&self, dim_a: usize, dim_b: usize) -> Result<Self> {
-        if dim_a * dim_b != self.dim {
-            return Err(KanaError::IncompatibleSubsystems);
+        if checked_dim(dim_a, dim_b)? != self.dim {
+            return Err(KanaError::incompatible_subsystems());
         }
         let mut reduced = vec![(0.0, 0.0); dim_a * dim_a];
         for i in 0..dim_a {
@@ -270,6 +214,15 @@ impl DensityMatrix {
             dim: dim_a,
         })
     }
+}
+
+/// −Σ λ log₂ λ over eigenvalues λ > 1e-15.
+fn entropy_of(eigenvalues: &[f64]) -> f64 {
+    eigenvalues
+        .iter()
+        .filter(|&&l| l > 1e-15)
+        .map(|&l| -l * l.log2())
+        .sum()
 }
 
 /// Create the Bell state |Φ+⟩ = (|00⟩ + |11⟩)/√2.
@@ -300,21 +253,18 @@ pub fn bell_psi_minus() -> Vec<(f64, f64)> {
     vec![(0.0, 0.0), (s, 0.0), (-s, 0.0), (0.0, 0.0)]
 }
 
-/// Concurrence for a 2-qubit density matrix.
+/// Concurrence of a 2-qubit pure state: C = 2|ad − bc|
+/// where |ψ⟩ = a|00⟩ + b|01⟩ + c|10⟩ + d|11⟩.
 ///
-/// C = max(0, λ₁ − λ₂ − λ₃ − λ₄) where λᵢ are eigenvalues of
-/// √(√ρ ρ̃ √ρ) in decreasing order, and ρ̃ = (σy⊗σy)ρ*(σy⊗σy).
-///
-/// For pure states: C = 2|ad - bc| where |ψ⟩ = a|00⟩ + b|01⟩ + c|10⟩ + d|11⟩.
+/// Returns 0.0 if `amplitudes` does not have exactly 4 entries. The amplitudes
+/// are assumed normalized. (The mixed-state Wootters concurrence,
+/// max(0, λ₁ − λ₂ − λ₃ − λ₄) over the square roots of the eigenvalues of
+/// ρ(σy⊗σy)ρ*(σy⊗σy), is not implemented.)
 #[must_use]
 pub fn concurrence_pure(amplitudes: &[(f64, f64)]) -> f64 {
-    if amplitudes.len() != 4 {
+    let &[(a_re, a_im), (b_re, b_im), (c_re, c_im), (d_re, d_im)] = amplitudes else {
         return 0.0;
-    }
-    let (a_re, a_im) = amplitudes[0]; // |00⟩
-    let (b_re, b_im) = amplitudes[1]; // |01⟩
-    let (c_re, c_im) = amplitudes[2]; // |10⟩
-    let (d_re, d_im) = amplitudes[3]; // |11⟩
+    };
 
     // ad - bc (complex multiplication)
     let prod_re = (a_re * d_re - a_im * d_im) - (b_re * c_re - b_im * c_im);
@@ -326,37 +276,47 @@ pub fn concurrence_pure(amplitudes: &[(f64, f64)]) -> f64 {
 /// Schmidt decomposition of a bipartite pure state.
 ///
 /// For |ψ⟩ ∈ H_A ⊗ H_B, returns the Schmidt coefficients λᵢ such that
-/// |ψ⟩ = Σᵢ λᵢ |aᵢ⟩|bᵢ⟩ where λᵢ ≥ 0 and Σ λᵢ² = 1.
+/// |ψ⟩ = Σᵢ λᵢ |aᵢ⟩|bᵢ⟩ where λᵢ ≥ 0 and Σ λᵢ² = 1, in decreasing order,
+/// omitting coefficients ≤ `NORM_TOLERANCE`.
 ///
 /// The number of non-zero coefficients (Schmidt rank) measures entanglement:
 /// rank 1 = separable, rank > 1 = entangled.
+///
+/// Works with complex amplitudes. With ψ reshaped to the d_A × d_B matrix M,
+/// the coefficients are the singular values of M, computed by one-sided
+/// Jacobi in O(min(d_A,d_B)²·max(d_A,d_B)) time per sweep. The full
+/// (d_A·d_B)² density matrix is never built, and a zero coefficient stays at
+/// rounding level (≈1e-16) instead of the ≈1e-8 that √eig(ρ_A) gives, so
+/// [`schmidt_rank`] does not count rounding noise as entanglement.
+#[tracing::instrument(level = "trace", target = "kana", skip(amplitudes))]
 pub fn schmidt_decomposition(
     amplitudes: &[(f64, f64)],
     dim_a: usize,
     dim_b: usize,
 ) -> Result<Vec<f64>> {
-    if amplitudes.len() != dim_a * dim_b {
-        return Err(KanaError::DimensionMismatch {
-            expected: dim_a * dim_b,
-            got: amplitudes.len(),
-        });
+    let total = checked_dim(dim_a, dim_b)?;
+    if amplitudes.len() != total {
+        return Err(KanaError::dimension_mismatch(total, amplitudes.len()));
     }
 
-    // Reshape amplitudes into a dim_a × dim_b matrix (real part only for now)
-    // Then compute singular values via eigenvalues of M M†
-    // For a real-valued state, SVD singular values = sqrt(eigenvalues of ρ_A)
-    let dm = DensityMatrix::from_pure_state(amplitudes);
-    let reduced = dm.partial_trace_b(dim_a, dim_b)?;
-    let eigenvalues = reduced.hermitian_eigenvalues();
-
-    // Schmidt coefficients = sqrt of eigenvalues of reduced density matrix
-    let mut coeffs: Vec<f64> = eigenvalues
+    // ψ[a·d_B + b] = M[a][b]. The Schmidt coefficients are the singular
+    // values of M; work on the orientation with fewer rows.
+    let mut m: Vec<C> = if dim_a <= dim_b {
+        amplitudes.to_vec()
+    } else {
+        let mut t = Vec::with_capacity(total);
+        for b in 0..dim_b {
+            for a in 0..dim_a {
+                t.push(amplitudes[a * dim_b + b]);
+            }
+        }
+        t
+    };
+    let (rows, cols) = (dim_a.min(dim_b), dim_a.max(dim_b));
+    Ok(linalg::singular_values(&mut m, rows, cols)
         .into_iter()
-        .map(|l| l.max(0.0).sqrt())
         .filter(|&c| c > NORM_TOLERANCE)
-        .collect();
-    coeffs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(coeffs)
+        .collect())
 }
 
 /// Schmidt rank of a bipartite state (number of non-zero Schmidt coefficients).
@@ -371,10 +331,13 @@ pub fn schmidt_rank(amplitudes: &[(f64, f64)], dim_a: usize, dim_b: usize) -> Re
 /// Given ⟨X⟩, ⟨Y⟩, ⟨Z⟩ (Bloch vector components), reconstructs:
 /// ρ = (I + x·σx + y·σy + z·σz) / 2
 ///
+/// The result is a valid state only if x² + y² + z² ≤ 1 (check with
+/// [`DensityMatrix::validate`]); estimates from finite counts can fall outside.
+///
 /// The expectation values can be estimated from measurement statistics:
 /// - ⟨Z⟩ = P(|0⟩) − P(|1⟩) in computational basis
 /// - ⟨X⟩ = P(|+⟩) − P(|−⟩) in X basis (apply H before measuring)
-/// - ⟨Y⟩ = P(|+i⟩) − P(|−i⟩) in Y basis (apply S†H before measuring)
+/// - ⟨Y⟩ = P(|+i⟩) − P(|−i⟩) in Y basis (apply S†, then H, before measuring)
 #[must_use]
 pub fn tomography_single_qubit(expect_x: f64, expect_y: f64, expect_z: f64) -> DensityMatrix {
     // ρ = (I + x·σx + y·σy + z·σz) / 2
@@ -394,9 +357,9 @@ pub fn tomography_single_qubit(expect_x: f64, expect_y: f64, expect_z: f64) -> D
 /// Takes counts of 0 and 1 outcomes in each basis:
 /// - `z_counts`: (count_0, count_1) from computational basis measurement
 /// - `x_counts`: (count_0, count_1) from X basis measurement (H then measure)
-/// - `y_counts`: (count_0, count_1) from Y basis measurement (S†H then measure)
+/// - `y_counts`: (count_0, count_1) from Y basis measurement (S†, then H, then measure)
 ///
-/// Returns (⟨X⟩, ⟨Y⟩, ⟨Z⟩).
+/// Returns (⟨X⟩, ⟨Y⟩, ⟨Z⟩). A basis with no counts gives 0.
 #[must_use]
 pub fn estimate_pauli_expectations(
     z_counts: (usize, usize),
@@ -404,11 +367,12 @@ pub fn estimate_pauli_expectations(
     y_counts: (usize, usize),
 ) -> (f64, f64, f64) {
     let expect = |(n0, n1): (usize, usize)| -> f64 {
-        let total = (n0 + n1) as f64;
+        let (n0, n1) = (n0 as f64, n1 as f64);
+        let total = n0 + n1;
         if total == 0.0 {
             return 0.0;
         }
-        (n0 as f64 - n1 as f64) / total
+        (n0 - n1) / total
     };
     (expect(x_counts), expect(y_counts), expect(z_counts))
 }
@@ -417,58 +381,50 @@ pub fn estimate_pauli_expectations(
 // Fidelity and distance metrics
 // ---------------------------------------------------------------------------
 
-/// Quantum state fidelity F(ρ, σ) for two density matrices.
+/// Tr(ρσ) for Hermitian ρ, σ (real part of Σᵢⱼ ρᵢⱼ σⱼᵢ).
+fn trace_product(rho: &DensityMatrix, sigma: &DensityMatrix) -> f64 {
+    let n = rho.dim;
+    let mut f = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            let (r_re, r_im) = rho.elements[i * n + j];
+            let (s_re, s_im) = sigma.elements[j * n + i];
+            f += r_re * s_re - r_im * s_im;
+        }
+    }
+    f
+}
+
+/// Quantum state fidelity F(ρ, σ) = (Tr √(√ρ σ √ρ))² (Uhlmann–Jozsa).
 ///
-/// Exact when at least one state is pure: F = Tr(ρσ).
-/// For mixed-mixed states: uses an eigenvalue-based upper bound approximation.
-/// For exact Uhlmann fidelity on mixed states, use the hisab bridge
-/// (`eigenvalues_hermitian` + matrix square root).
+/// Exact for any pair of density matrices. When either state is pure
+/// (purity 1 within `NORM_TOLERANCE`) it reduces to Tr(ρσ), which is used
+/// directly. Otherwise √ρ comes from the eigen-decomposition of ρ (negative
+/// rounding-level eigenvalues are clamped to 0) and the eigenvalues νᵢ of
+/// √ρ σ √ρ give F = (Σ √νᵢ)².
 ///
 /// Returns a value in \[0, 1\] where 1 means identical states.
+#[tracing::instrument(level = "trace", target = "kana", skip_all, fields(dim = rho.dim()))]
 pub fn state_fidelity(rho: &DensityMatrix, sigma: &DensityMatrix) -> Result<f64> {
     if rho.dim() != sigma.dim() {
-        return Err(KanaError::DimensionMismatch {
-            expected: rho.dim(),
-            got: sigma.dim(),
-        });
+        return Err(KanaError::dimension_mismatch(rho.dim(), sigma.dim()));
     }
     let n = rho.dim();
-    // F = Tr(ρσ) + 2√(det(ρ) · det(σ)) — exact for 2×2
-    // For general case, use: F ≈ Σ √(λ_i · μ_i) where λ, μ are eigenvalues
-    // sorted in decreasing order. This is an upper bound but good for
-    // practical density matrices.
-    let evals_rho = rho.hermitian_eigenvalues();
-    let evals_sigma = sigma.hermitian_eigenvalues();
 
-    let mut sorted_rho = evals_rho;
-    let mut sorted_sigma = evals_sigma;
-    sorted_rho.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    sorted_sigma.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-
-    // For the simple case where at least one is pure, F = Tr(ρσ)
-    let purity_rho = rho.purity();
-    let purity_sigma = sigma.purity();
-    if (purity_rho - 1.0).abs() < NORM_TOLERANCE || (purity_sigma - 1.0).abs() < NORM_TOLERANCE {
-        // One is pure: F = Tr(ρσ)
-        let mut f = 0.0;
-        for i in 0..n {
-            for j in 0..n {
-                let (r_re, r_im) = rho.element(i, j).unwrap();
-                let (s_re, s_im) = sigma.element(j, i).unwrap();
-                f += r_re * s_re - r_im * s_im;
-            }
-        }
-        return Ok(f.clamp(0.0, 1.0));
+    if (rho.purity() - 1.0).abs() < NORM_TOLERANCE || (sigma.purity() - 1.0).abs() < NORM_TOLERANCE
+    {
+        return Ok(trace_product(rho, sigma).clamp(0.0, 1.0));
     }
 
-    // General mixed-state: F = (Σ √λ_i)² where λ_i are eigenvalues of √ρ σ √ρ
-    // Approximate via eigenvalue product
-    let f: f64 = sorted_rho
+    let eig = linalg::hermitian_eigen(&rho.elements, n, true);
+    let sqrt_rho = linalg::hermitian_function(&eig, n, |l| l.max(0.0).sqrt());
+    let inner = linalg::matmul(&linalg::matmul(&sqrt_rho, &sigma.elements, n), &sqrt_rho, n);
+    let root_sum: f64 = linalg::hermitian_eigen(&inner, n, false)
+        .values
         .iter()
-        .zip(sorted_sigma.iter())
-        .map(|(&r, &s)| (r.max(0.0) * s.max(0.0)).sqrt())
-        .sum::<f64>();
-    Ok((f * f).clamp(0.0, 1.0))
+        .map(|&v| v.max(0.0).sqrt())
+        .sum();
+    Ok((root_sum * root_sum).clamp(0.0, 1.0))
 }
 
 /// Trace distance D(ρ, σ) = ½ ‖ρ − σ‖₁.
@@ -477,23 +433,16 @@ pub fn state_fidelity(rho: &DensityMatrix, sigma: &DensityMatrix) -> Result<f64>
 /// the two states in a single measurement. Range: \[0, 1\].
 pub fn trace_distance(rho: &DensityMatrix, sigma: &DensityMatrix) -> Result<f64> {
     if rho.dim() != sigma.dim() {
-        return Err(KanaError::DimensionMismatch {
-            expected: rho.dim(),
-            got: sigma.dim(),
-        });
+        return Err(KanaError::dimension_mismatch(rho.dim(), sigma.dim()));
     }
-    let n = rho.dim();
     // Compute ρ − σ, then find eigenvalues, then D = ½ Σ |λ_i|
-    let mut diff_elements = Vec::with_capacity(n * n);
-    for i in 0..n {
-        for j in 0..n {
-            let (r_re, r_im) = rho.element(i, j).unwrap();
-            let (s_re, s_im) = sigma.element(i, j).unwrap();
-            diff_elements.push((r_re - s_re, r_im - s_im));
-        }
-    }
-    let diff = DensityMatrix::new(n, diff_elements)?;
-    let eigenvalues = diff.hermitian_eigenvalues();
+    let diff: Vec<C> = rho
+        .elements
+        .iter()
+        .zip(&sigma.elements)
+        .map(|(r, s)| (r.0 - s.0, r.1 - s.1))
+        .collect();
+    let eigenvalues = linalg::hermitian_eigen(&diff, rho.dim, false).values;
     let trace_norm: f64 = eigenvalues.iter().map(|&l| l.abs()).sum();
     Ok(0.5 * trace_norm)
 }
@@ -511,8 +460,8 @@ pub fn partial_transpose_a(
     dim_a: usize,
     dim_b: usize,
 ) -> Result<DensityMatrix> {
-    if dim_a * dim_b != rho.dim() {
-        return Err(KanaError::IncompatibleSubsystems);
+    if checked_dim(dim_a, dim_b)? != rho.dim() {
+        return Err(KanaError::incompatible_subsystems());
     }
     let n = rho.dim();
     let mut elements = vec![(0.0, 0.0); n * n];
@@ -525,12 +474,12 @@ pub fn partial_transpose_a(
                     // Transpose A indices: swap i_a ↔ j_a
                     let pt_row = j_a * dim_b + i_b;
                     let pt_col = i_a * dim_b + j_b;
-                    elements[pt_row * n + pt_col] = rho.element(row, col).unwrap();
+                    elements[pt_row * n + pt_col] = rho.elements[row * n + col];
                 }
             }
         }
     }
-    DensityMatrix::new(n, elements)
+    Ok(DensityMatrix { elements, dim: n })
 }
 
 /// Negativity N(ρ) = (‖ρ^(T_A)‖₁ − 1) / 2.
@@ -556,33 +505,26 @@ pub fn log_negativity(rho: &DensityMatrix, dim_a: usize, dim_b: usize) -> Result
 ///
 /// Captures total correlations (classical + quantum) between subsystems.
 pub fn mutual_information(rho: &DensityMatrix, dim_a: usize, dim_b: usize) -> Result<f64> {
-    if dim_a * dim_b != rho.dim() {
-        return Err(KanaError::IncompatibleSubsystems);
+    if checked_dim(dim_a, dim_b)? != rho.dim() {
+        return Err(KanaError::incompatible_subsystems());
     }
-    let s_ab = rho.von_neumann_entropy();
-    let rho_a = rho.partial_trace_b(dim_a, dim_b)?;
-    let s_a = rho_a.von_neumann_entropy();
-    // For S(B), we need partial_trace_a. Use transpose trick:
-    // partial_trace_a(rho, dim_a, dim_b) = partial_trace_b(rho_swapped, dim_b, dim_a)
-    // Build rho with subsystems swapped
     let n = rho.dim();
-    let mut swapped = vec![(0.0, 0.0); n * n];
-    for i_a in 0..dim_a {
-        for i_b in 0..dim_b {
-            for j_a in 0..dim_a {
-                for j_b in 0..dim_b {
-                    let orig_row = i_a * dim_b + i_b;
-                    let orig_col = j_a * dim_b + j_b;
-                    let swap_row = i_b * dim_a + i_a;
-                    let swap_col = j_b * dim_a + j_a;
-                    swapped[swap_row * n + swap_col] = rho.element(orig_row, orig_col).unwrap();
-                }
+    let s_ab = rho.von_neumann_entropy();
+    let s_a = rho.partial_trace_b(dim_a, dim_b)?.von_neumann_entropy();
+    // ρ_B[i][j] = Σ_a ρ[(a,i),(a,j)]
+    let mut rho_b = vec![(0.0, 0.0); dim_b * dim_b];
+    for i in 0..dim_b {
+        for j in 0..dim_b {
+            let (mut re, mut im) = (0.0, 0.0);
+            for a in 0..dim_a {
+                let (r, m) = rho.elements[(a * dim_b + i) * n + (a * dim_b + j)];
+                re += r;
+                im += m;
             }
+            rho_b[i * dim_b + j] = (re, im);
         }
     }
-    let rho_swapped = DensityMatrix::new(n, swapped)?;
-    let rho_b = rho_swapped.partial_trace_b(dim_b, dim_a)?;
-    let s_b = rho_b.von_neumann_entropy();
+    let s_b = entropy_of(&linalg::hermitian_eigen(&rho_b, dim_b, false).values);
     Ok(s_a + s_b - s_ab)
 }
 
@@ -610,35 +552,52 @@ pub fn entanglement_of_formation(concurrence: f64) -> f64 {
 /// A quantum noise channel defined by Kraus operators.
 ///
 /// Applies ρ → Σₖ Eₖ ρ Eₖ† where the Eₖ satisfy Σₖ Eₖ†Eₖ = I.
+/// Deserialization re-runs the checks of [`NoiseChannel::new`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "NoiseChannelRepr")]
 pub struct NoiseChannel {
     /// Kraus operators as (dim, elements) where elements are (re, im) pairs.
     kraus_ops: Vec<Vec<(f64, f64)>>,
     dim: usize,
 }
 
+/// Unvalidated serialized form of [`NoiseChannel`].
+#[derive(Deserialize)]
+struct NoiseChannelRepr {
+    kraus_ops: Vec<Vec<(f64, f64)>>,
+    dim: usize,
+}
+
+impl TryFrom<NoiseChannelRepr> for NoiseChannel {
+    type Error = KanaError;
+
+    fn try_from(repr: NoiseChannelRepr) -> Result<Self> {
+        Self::new(repr.dim, repr.kraus_ops)
+    }
+}
+
+/// Tolerance on the Kraus completeness relation Σ E†E = I.
+const KRAUS_TOLERANCE: f64 = 1e-6;
+
 impl NoiseChannel {
     /// Create a noise channel from a set of Kraus operators.
     ///
     /// Each operator is a flat row-major complex matrix of size dim×dim.
     ///
-    /// Validates that Σₖ Eₖ†Eₖ ≈ I (trace preservation / Kraus completeness).
+    /// Validates that every element is finite and that Σₖ Eₖ†Eₖ ≈ I within
+    /// 1e-6 (trace preservation / Kraus completeness).
     pub fn new(dim: usize, kraus_ops: Vec<Vec<(f64, f64)>>) -> Result<Self> {
         if dim == 0 {
-            return Err(KanaError::InvalidParameter {
-                reason: "noise channel dimension must be > 0".into(),
-            });
+            return Err(KanaError::invalid("noise channel dimension must be > 0"));
         }
+        let expected = checked_dim(dim, dim)?;
         for op in &kraus_ops {
-            if op.len() != dim * dim {
-                return Err(KanaError::DimensionMismatch {
-                    expected: dim * dim,
-                    got: op.len(),
-                });
+            if op.len() != expected {
+                return Err(KanaError::dimension_mismatch(expected, op.len()));
             }
         }
         // Validate Kraus completeness: Σ E†E ≈ I
-        let mut sum = vec![(0.0, 0.0); dim * dim];
+        let mut sum = vec![(0.0, 0.0); expected];
         for op in &kraus_ops {
             for i in 0..dim {
                 for j in 0..dim {
@@ -655,17 +614,15 @@ impl NoiseChannel {
                 }
             }
         }
-        // Check sum ≈ I
+        // Check sum ≈ I (written so that NaN fails)
         for i in 0..dim {
             for j in 0..dim {
                 let (re, im) = sum[i * dim + j];
                 let expected_re = if i == j { 1.0 } else { 0.0 };
-                if (re - expected_re).abs() > 1e-6 || im.abs() > 1e-6 {
-                    return Err(KanaError::InvalidParameter {
-                        reason: format!(
-                            "Kraus operators not trace-preserving: Σ E†E[{i},{j}] = ({re:.6}, {im:.6}), expected ({expected_re}, 0)"
-                        ),
-                    });
+                if !((re - expected_re).abs() <= KRAUS_TOLERANCE && im.abs() <= KRAUS_TOLERANCE) {
+                    return Err(KanaError::invalid(format!(
+                        "Kraus operators not trace-preserving: Σ E†E[{i},{j}] = ({re:.6}, {im:.6}), expected ({expected_re}, 0)"
+                    )));
                 }
             }
         }
@@ -675,46 +632,16 @@ impl NoiseChannel {
     /// Apply this channel to a density matrix: ρ → Σₖ Eₖ ρ Eₖ†.
     pub fn apply(&self, rho: &DensityMatrix) -> Result<DensityMatrix> {
         if rho.dim() != self.dim {
-            return Err(KanaError::DimensionMismatch {
-                expected: self.dim,
-                got: rho.dim(),
-            });
+            return Err(KanaError::dimension_mismatch(self.dim, rho.dim()));
         }
         let n = self.dim;
         let mut result = vec![(0.0, 0.0); n * n];
+        let mut temp = vec![(0.0, 0.0); n * n];
 
         for kraus in &self.kraus_ops {
-            // Compute E ρ E†
-            // First: temp = E ρ
-            let mut temp = vec![(0.0, 0.0); n * n];
-            for i in 0..n {
-                for j in 0..n {
-                    let (mut re, mut im) = (0.0, 0.0);
-                    for k in 0..n {
-                        let (e_re, e_im) = kraus[i * n + k];
-                        let (r_re, r_im) = rho.elements[k * n + j];
-                        re += e_re * r_re - e_im * r_im;
-                        im += e_re * r_im + e_im * r_re;
-                    }
-                    temp[i * n + j] = (re, im);
-                }
-            }
-            // Then: result += temp × E†
-            for i in 0..n {
-                for j in 0..n {
-                    let (mut re, mut im) = (0.0, 0.0);
-                    for k in 0..n {
-                        let (t_re, t_im) = temp[i * n + k];
-                        // E†[k][j] = conj(E[j][k])
-                        let (e_re, e_im) = kraus[j * n + k];
-                        let (ed_re, ed_im) = (e_re, -e_im);
-                        re += t_re * ed_re - t_im * ed_im;
-                        im += t_re * ed_im + t_im * ed_re;
-                    }
-                    result[i * n + j].0 += re;
-                    result[i * n + j].1 += im;
-                }
-            }
+            // temp = E ρ, result += temp E†
+            linalg::matmul_into(kraus, &rho.elements, n, &mut temp);
+            linalg::matmul_dagger_acc(&temp, kraus, n, &mut result);
         }
 
         Ok(DensityMatrix {
@@ -724,33 +651,18 @@ impl NoiseChannel {
     }
 
     /// Compose two noise channels: apply self first, then other.
+    ///
+    /// The composed channel has `self.len() × other.len()` Kraus operators.
     pub fn compose(&self, other: &Self) -> Result<Self> {
         if self.dim != other.dim {
-            return Err(KanaError::DimensionMismatch {
-                expected: self.dim,
-                got: other.dim,
-            });
+            return Err(KanaError::dimension_mismatch(self.dim, other.dim));
         }
         // Composed Kraus: { F_j E_k } for all j, k
         let n = self.dim;
-        let mut composed = Vec::new();
+        let mut composed = Vec::with_capacity(self.kraus_ops.len() * other.kraus_ops.len());
         for f_op in &other.kraus_ops {
             for e_op in &self.kraus_ops {
-                // Multiply F × E
-                let mut prod = vec![(0.0, 0.0); n * n];
-                for i in 0..n {
-                    for j in 0..n {
-                        let (mut re, mut im) = (0.0, 0.0);
-                        for k in 0..n {
-                            let (f_re, f_im) = f_op[i * n + k];
-                            let (e_re, e_im) = e_op[k * n + j];
-                            re += f_re * e_re - f_im * e_im;
-                            im += f_re * e_im + f_im * e_re;
-                        }
-                        prod[i * n + j] = (re, im);
-                    }
-                }
-                composed.push(prod);
+                composed.push(linalg::matmul(f_op, e_op, n));
             }
         }
         Ok(Self {
@@ -764,9 +676,9 @@ impl NoiseChannel {
     /// `p` is the depolarization probability (0 = no noise, 1 = maximally mixed).
     pub fn depolarizing(p: f64) -> Result<Self> {
         if !(0.0..=1.0).contains(&p) {
-            return Err(KanaError::InvalidParameter {
-                reason: format!("depolarizing probability {p} not in [0, 1]"),
-            });
+            return Err(KanaError::invalid(format!(
+                "depolarizing probability {p} not in [0, 1]"
+            )));
         }
         let s0 = (1.0 - 3.0 * p / 4.0).sqrt();
         let sp = (p / 4.0).sqrt();
@@ -790,9 +702,9 @@ impl NoiseChannel {
     /// `gamma` is the decay probability (0 = no damping, 1 = full relaxation to |0⟩).
     pub fn amplitude_damping(gamma: f64) -> Result<Self> {
         if !(0.0..=1.0).contains(&gamma) {
-            return Err(KanaError::InvalidParameter {
-                reason: format!("damping probability {gamma} not in [0, 1]"),
-            });
+            return Err(KanaError::invalid(format!(
+                "damping probability {gamma} not in [0, 1]"
+            )));
         }
         let sg = gamma.sqrt();
         let s1g = (1.0 - gamma).sqrt();
@@ -812,9 +724,9 @@ impl NoiseChannel {
     /// `gamma` is the dephasing probability (0 = no dephasing, 1 = full dephasing).
     pub fn phase_damping(gamma: f64) -> Result<Self> {
         if !(0.0..=1.0).contains(&gamma) {
-            return Err(KanaError::InvalidParameter {
-                reason: format!("damping probability {gamma} not in [0, 1]"),
-            });
+            return Err(KanaError::invalid(format!(
+                "damping probability {gamma} not in [0, 1]"
+            )));
         }
         let s1g = (1.0 - gamma).sqrt();
         let sg = gamma.sqrt();
@@ -835,35 +747,28 @@ impl NoiseChannel {
     ///
     /// The Choi matrix is a d²×d² density matrix (up to normalization by d).
     /// A channel is CP iff J(E) ≥ 0, and TP iff Tr_output(J(E)) = I.
+    #[must_use]
     pub fn choi_matrix(&self) -> DensityMatrix {
         let d = self.dim;
         let d2 = d * d;
         let mut choi = vec![(0.0, 0.0); d2 * d2];
 
-        // For each basis pair |i⟩⟨j|, compute E(|i⟩⟨j|) and place in Choi matrix
-        for i in 0..d {
-            for j in 0..d {
-                // Construct |i⟩⟨j| as a density matrix
-                let mut ij_elements = vec![(0.0, 0.0); d * d];
-                ij_elements[i * d + j] = (1.0, 0.0);
-                let ij_dm = DensityMatrix {
-                    elements: ij_elements,
-                    dim: d,
-                };
-
-                // Apply channel: E(|i⟩⟨j|)
-                let e_ij = self.apply(&ij_dm).unwrap_or(DensityMatrix {
-                    elements: vec![(0.0, 0.0); d * d],
-                    dim: d,
-                });
-
-                // Place in Choi matrix: J[a*d+i][b*d+j] = E(|i⟩⟨j|)[a][b]
-                for a in 0..d {
-                    for b in 0..d {
-                        let (re, im) = e_ij.element(a, b).unwrap_or((0.0, 0.0));
-                        let row = a * d + i;
-                        let col = b * d + j;
-                        choi[row * d2 + col] = (re, im);
+        // E(|i⟩⟨j|)[a][b] = Σₖ Eₖ[a][i] conj(Eₖ[b][j])
+        for kraus in &self.kraus_ops {
+            for i in 0..d {
+                for j in 0..d {
+                    for a in 0..d {
+                        let (x_re, x_im) = kraus[a * d + i];
+                        if x_re == 0.0 && x_im == 0.0 {
+                            continue;
+                        }
+                        for b in 0..d {
+                            let (y_re, y_im) = kraus[b * d + j];
+                            // Place in Choi matrix: J[a*d+i][b*d+j] = E(|i⟩⟨j|)[a][b]
+                            let slot = &mut choi[(a * d + i) * d2 + (b * d + j)];
+                            slot.0 += x_re * y_re + x_im * y_im;
+                            slot.1 += x_im * y_re - x_re * y_im;
+                        }
                     }
                 }
             }
@@ -877,24 +782,22 @@ impl NoiseChannel {
 
     /// Process fidelity between this channel and the identity channel.
     ///
-    /// F_pro = Tr(J(E) · J(I)) / d² where J is the Choi matrix.
+    /// F_pro = Tr(J(E) · J(I)) / d² = (1/d²) Σₖ |Tr Eₖ|².
     /// For a perfect channel, F_pro = 1.
     #[must_use]
     pub fn process_fidelity(&self) -> f64 {
         let d = self.dim;
-        let choi = self.choi_matrix();
-        // J(I) for the identity channel is |Φ+⟩⟨Φ+| (maximally entangled state)
-        // F_pro = (1/d) Σ_ij |J[i*d+i][j*d+j]|  ... simplified:
-        // = (1/d²) Σ_{i,j} Re(J[(i*d+i),(j*d+j)])  (diagonal blocks of Choi)
-        let mut f = 0.0;
-        for i in 0..d {
-            for j in 0..d {
-                let row = i * d + i;
-                let col = j * d + j;
-                let (re, _im) = choi.element(row, col).unwrap_or((0.0, 0.0));
-                f += re;
-            }
-        }
+        let f: f64 = self
+            .kraus_ops
+            .iter()
+            .map(|kraus| {
+                let (re, im) = (0..d).fold((0.0, 0.0), |acc, i| {
+                    let (r, m) = kraus[i * d + i];
+                    (acc.0 + r, acc.1 + m)
+                });
+                re * re + im * im
+            })
+            .sum();
         (f / (d as f64 * d as f64)).clamp(0.0, 1.0)
     }
 
@@ -1332,5 +1235,228 @@ mod tests {
         .unwrap();
         let f = ch.average_gate_fidelity();
         assert!((f - 1.0).abs() < 1e-5);
+    }
+
+    fn qubit_state(x: f64, y: f64, z: f64) -> DensityMatrix {
+        tomography_single_qubit(x, y, z)
+    }
+
+    /// Exact qubit fidelity: Tr(ρσ) + 2√(det ρ · det σ).
+    fn qubit_fidelity(r: (f64, f64, f64), s: (f64, f64, f64)) -> f64 {
+        let dot = r.0 * s.0 + r.1 * s.1 + r.2 * s.2;
+        let det = |v: (f64, f64, f64)| (1.0 - (v.0 * v.0 + v.1 * v.1 + v.2 * v.2)) / 4.0;
+        (1.0 + dot) / 2.0 + 2.0 * (det(r) * det(s)).sqrt()
+    }
+
+    #[test]
+    fn test_fidelity_mixed_states_is_exact() {
+        let a =
+            DensityMatrix::new(2, vec![(0.7, 0.0), (0.0, 0.0), (0.0, 0.0), (0.3, 0.0)]).unwrap();
+        let b =
+            DensityMatrix::new(2, vec![(0.3, 0.0), (0.0, 0.0), (0.0, 0.0), (0.7, 0.0)]).unwrap();
+        // (√0.21 + √0.21)² = 0.84; the old eigenvalue pairing reported 1.0.
+        assert!((state_fidelity(&a, &b).unwrap() - 0.84).abs() < 1e-12);
+
+        let cases = [
+            ((0.3, 0.2, 0.5), (-0.1, 0.6, 0.2)),
+            ((0.0, 0.0, 0.9), (0.9, 0.0, 0.0)),
+            ((0.5, -0.5, 0.1), (0.5, -0.5, 0.1)),
+            ((0.1, 0.1, 0.1), (0.0, -0.7, 0.3)),
+        ];
+        for (r, s) in cases {
+            let f =
+                state_fidelity(&qubit_state(r.0, r.1, r.2), &qubit_state(s.0, s.1, s.2)).unwrap();
+            assert!((f - qubit_fidelity(r, s)).abs() < 1e-10, "{r:?} {s:?}: {f}");
+        }
+    }
+
+    #[test]
+    fn test_fidelity_symmetric_and_bounded() {
+        let depol = NoiseChannel::depolarizing(0.4).unwrap();
+        let damp = NoiseChannel::amplitude_damping(0.3).unwrap();
+        let psi = [(0.6, 0.0), (0.0, 0.8)];
+        let rho1 = depol.apply(&DensityMatrix::from_pure_state(&psi)).unwrap();
+        let rho2 = damp.apply(&qubit_state(0.2, -0.3, 0.4)).unwrap();
+        // Two-qubit mixed states as tensor products with different partners.
+        let kron = |a: &DensityMatrix, b: &DensityMatrix| {
+            let (x, y) = (a.elements(), b.elements());
+            let mut e = vec![(0.0, 0.0); 16];
+            for i in 0..2 {
+                for j in 0..2 {
+                    for k in 0..2 {
+                        for l in 0..2 {
+                            e[(i * 2 + k) * 4 + (j * 2 + l)] =
+                                crate::linalg::cmul(x[i * 2 + j], y[k * 2 + l]);
+                        }
+                    }
+                }
+            }
+            DensityMatrix::new(4, e).unwrap()
+        };
+        let a = kron(&rho1, &rho2);
+        let b = kron(&rho2, &rho1);
+        let fab = state_fidelity(&a, &b).unwrap();
+        let fba = state_fidelity(&b, &a).unwrap();
+        assert!((fab - fba).abs() < 1e-12);
+        // Fidelity is multiplicative over tensor products.
+        let f1 = state_fidelity(&rho1, &rho2).unwrap();
+        assert!((fab - f1 * f1).abs() < 1e-10, "{fab} vs {}", f1 * f1);
+        assert!((state_fidelity(&a, &a).unwrap() - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_hermitian_eigenvalues_complex_entries() {
+        // [[2, i], [−i, 2]] → 3, 1
+        let m =
+            DensityMatrix::new(2, vec![(2.0, 0.0), (0.0, 1.0), (0.0, -1.0), (2.0, 0.0)]).unwrap();
+        let ev = m.hermitian_eigenvalues();
+        assert!((ev[0] - 3.0).abs() < 1e-14 && (ev[1] - 1.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn test_schmidt_complex_and_rectangular() {
+        // Reference: eigenvalues of the reduced density matrix on the smaller side.
+        let reference = |amps: &[(f64, f64)], da: usize, db: usize| -> Vec<f64> {
+            let dm = DensityMatrix::from_pure_state(amps);
+            let reduced = dm.partial_trace_b(da, db).unwrap();
+            reduced
+                .hermitian_eigenvalues()
+                .into_iter()
+                .map(|l| l.max(0.0).sqrt())
+                .collect()
+        };
+        let mut seed = 3u64;
+        let mut amps: Vec<(f64, f64)> = (0..8)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let a = (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (a, (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5)
+            })
+            .collect();
+        let norm = amps
+            .iter()
+            .map(|a| a.0 * a.0 + a.1 * a.1)
+            .sum::<f64>()
+            .sqrt();
+        for a in &mut amps {
+            *a = (a.0 / norm, a.1 / norm);
+        }
+        for (da, db) in [(2, 4), (4, 2), (1, 8), (8, 1)] {
+            let got = schmidt_decomposition(&amps, da, db).unwrap();
+            // At most min(d_A, d_B) coefficients; the 4×2 split used to report 4.
+            assert_eq!(got.len(), da.min(db), "{da}x{db}");
+            let want = reference(&amps, da, db);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-9, "{da}x{db}: {got:?} vs {want:?}");
+            }
+            let total: f64 = got.iter().map(|c| c * c).sum();
+            assert!((total - 1.0).abs() < 1e-12);
+        }
+        assert!(schmidt_decomposition(&amps, usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn test_schmidt_rank_of_random_product_states() {
+        // a ⊗ b with generic complex factors has rank exactly 1.
+        let mut seed = 11u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        for (da, db) in [(2, 2), (4, 2), (2, 8), (8, 8)] {
+            let a: Vec<(f64, f64)> = (0..da).map(|_| (next(), next())).collect();
+            let b: Vec<(f64, f64)> = (0..db).map(|_| (next(), next())).collect();
+            let mut psi: Vec<(f64, f64)> = a
+                .iter()
+                .flat_map(|&x| b.iter().map(move |&y| crate::linalg::cmul(x, y)))
+                .collect();
+            let norm = psi
+                .iter()
+                .map(|z| z.0 * z.0 + z.1 * z.1)
+                .sum::<f64>()
+                .sqrt();
+            for z in &mut psi {
+                *z = (z.0 / norm, z.1 / norm);
+            }
+            assert_eq!(schmidt_rank(&psi, da, db).unwrap(), 1, "{da}x{db}");
+        }
+    }
+
+    #[test]
+    fn test_density_matrix_validation() {
+        assert!(DensityMatrix::new(2, vec![(f64::NAN, 0.0); 4]).is_err());
+        assert!(DensityMatrix::new(usize::MAX, vec![]).is_err());
+        // tomography can produce NaN; validate must reject it.
+        assert!(
+            tomography_single_qubit(f64::NAN, 0.0, 0.0)
+                .validate()
+                .is_err()
+        );
+        // Outside the Bloch ball: not PSD.
+        assert!(tomography_single_qubit(0.0, 0.0, 1.5).validate().is_err());
+        // Complex diagonal: not Hermitian.
+        let m =
+            DensityMatrix::new(2, vec![(0.5, 0.1), (0.0, 0.0), (0.0, 0.0), (0.5, -0.1)]).unwrap();
+        assert!(m.validate().is_err());
+        let bad = r#"{"elements":[[1.0,0.0]],"dim":2}"#;
+        assert!(serde_json::from_str::<DensityMatrix>(bad).is_err());
+    }
+
+    #[test]
+    fn test_noise_channel_validation() {
+        let nan = vec![vec![(f64::NAN, 0.0); 4]];
+        assert!(NoiseChannel::new(2, nan).is_err());
+        let ch = NoiseChannel::depolarizing(0.2).unwrap();
+        let json = serde_json::to_string(&ch).unwrap();
+        let back: NoiseChannel = serde_json::from_str(&json).unwrap();
+        assert!((back.process_fidelity() - ch.process_fidelity()).abs() < 1e-15);
+        let short = r#"{"kraus_ops":[[[1.0,0.0]]],"dim":2}"#;
+        assert!(serde_json::from_str::<NoiseChannel>(short).is_err());
+        let not_tp = r#"{"kraus_ops":[[[0.5,0.0],[0.0,0.0],[0.0,0.0],[0.5,0.0]]],"dim":2}"#;
+        assert!(serde_json::from_str::<NoiseChannel>(not_tp).is_err());
+    }
+
+    #[test]
+    fn test_process_fidelity_closed_forms() {
+        for p in [0.0, 0.1, 0.5, 1.0] {
+            let f = NoiseChannel::depolarizing(p).unwrap().process_fidelity();
+            assert!((f - (1.0 - 0.75 * p)).abs() < 1e-14);
+        }
+        for g in [0.0, 0.3, 1.0] {
+            let f = NoiseChannel::amplitude_damping(g)
+                .unwrap()
+                .process_fidelity();
+            let want = (1.0 + (1.0 - g).sqrt()).powi(2) / 4.0;
+            assert!((f - want).abs() < 1e-14);
+            // Consistent with the Choi matrix definition.
+            let ch = NoiseChannel::amplitude_damping(g).unwrap();
+            let choi = ch.choi_matrix();
+            let from_choi: f64 = (0..2)
+                .flat_map(|i| (0..2).map(move |j| (i, j)))
+                .map(|(i, j)| choi.element(i * 2 + i, j * 2 + j).unwrap().0)
+                .sum::<f64>()
+                / 4.0;
+            assert!((f - from_choi).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn test_estimate_pauli_large_counts() {
+        // Arguments are (z, x, y) counts; the result is (⟨X⟩, ⟨Y⟩, ⟨Z⟩).
+        let (x, y, z) = estimate_pauli_expectations((usize::MAX, 0), (0, usize::MAX), (1, 1));
+        assert_eq!((x, y, z), (-1.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn test_mutual_information_bell_and_asymmetric_split() {
+        let rho = DensityMatrix::from_pure_state(&bell_phi_plus());
+        assert!((mutual_information(&rho, 2, 2).unwrap() - 2.0).abs() < 1e-12);
+        // Asymmetric split: |0⟩ ⊗ Bell on 3 qubits as 2×4 has I(A:B) = 0.
+        let mut amps = vec![(0.0, 0.0); 8];
+        amps[0] = (std::f64::consts::FRAC_1_SQRT_2, 0.0);
+        amps[3] = (std::f64::consts::FRAC_1_SQRT_2, 0.0);
+        let rho = DensityMatrix::from_pure_state(&amps);
+        assert!(mutual_information(&rho, 2, 4).unwrap().abs() < 1e-12);
     }
 }

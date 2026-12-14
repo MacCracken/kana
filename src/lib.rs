@@ -21,6 +21,12 @@
 
 pub mod error;
 
+#[cfg(feature = "operator")]
+mod kernels;
+
+#[cfg(feature = "state")]
+mod linalg;
+
 #[cfg(feature = "state")]
 pub mod state;
 
