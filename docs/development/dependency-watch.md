@@ -20,7 +20,7 @@ No library outside the stdlib in the core. hisab is pinned at its release tag, f
 truth gate and its example. It is put in front of every suite; the digest of the corpus without the bridge's rows is the same with it and
 without. hisab's tree is in work by another agent, moving to cyrius 6.7.24, so a defect found in hisab is written up for it, never repaired
 from here. Under 6.7.24, 3.5.0 gives 13 float warnings in code the bridge does not reach, which `scripts/gates.sh` passes for
-`lib/hisab.cyr` alone (`HISAB_OWN`); drop that when the pin moves to the release that clears them. kana reads a ComplexMatrix's entries
+`lib/hisab.cyr` alone (`HISAB_OWN`); drop that when the pin moves to the release that clears them, in kana 2.1.1 (the roadmap). kana reads a ComplexMatrix's entries
 where hisab's `complex.cyr` header puts them, and `tests/bridge.tcyr` fails if they move. The cap, 65,536 entries, is copied into
 `_KANA_BRIDGE_ENTRIES`: check it at each pin.
 

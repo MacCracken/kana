@@ -90,7 +90,6 @@ fuzz() { step json '^=== 1 passed, 0 failed ===' cyrius fuzz --poison=ab --bound
 coverage() { step functions 'Functions executed' cyrius coverage --exec --min 90; }
 hygiene() {
     local f out
-    step lock '' cyrius deps --locked
     step bundles ' current: ' cyrius distlib --check
     step vet '' cyrius vet src/main.cyr
     for f in $(find src tests scripts/probes docs/examples -name '*.*cyr' | LC_ALL=C sort); do
@@ -103,11 +102,17 @@ hygiene() {
 }
 
 LANE=reference
-if [ -f tests/golden/truth.tsv ]; then
-    step corpus 'rows, the recorded digest' $PY scripts/oracle/gen.py --digest .
-else # alone: it takes every processor it is given, and the suites need what it writes
-    step corpus 'rows, the recorded digest' env KANA_WORKERS="$CORES" $PY scripts/oracle/gen.py --corpus .
-fi | tee "$OUT/corpus.lane"
+{
+    # Alone, before the lanes: they share ~/.cyrius/deps, and each lane's resolve clones a dependency that is not there. On a cold
+    # cache, as CI's is, two clones of hisab ran at once and the second refused the first's half-made checkout as tampered. This
+    # fills the cache, writes nothing in the tree, and fails when lib/ or cyrius.lock is not what the tags give.
+    step lock '' cyrius deps --locked
+    if [ -f tests/golden/truth.tsv ]; then
+        step corpus 'rows, the recorded digest' $PY scripts/oracle/gen.py --digest .
+    else # alone: it takes every processor it is given, and the suites need what it writes
+        step corpus 'rows, the recorded digest' env KANA_WORKERS="$CORES" $PY scripts/oracle/gen.py --corpus .
+    fi
+} | tee "$OUT/corpus.lane"
 for l in reference elf bounds logging aarch64 pe fuzz coverage hygiene; do lane $l $l; done
 wait
 cat "$OUT"/[!c]*.lane "$OUT"/coverage.lane

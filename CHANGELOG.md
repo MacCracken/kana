@@ -38,6 +38,9 @@ none a crash or a leak, all repaired or recorded.
   128 KiB advisory.
 - `scripts/gates.sh` passes the 13 float warnings hisab 3.5.0 gives under cyrius 6.7.24, in its own code that the bridge does not reach,
   and fails on any other. The results without the bridge are the same to the bit with hisab in front of every suite.
+- `scripts/gates.sh` resolves the dependencies once, alone, before its lanes (`cyrius deps --locked`, which writes nothing in the tree).
+  The lanes share `~/.cyrius/deps`: on CI's cold cache two of them cloned hisab at once, and the second refused the first's half-made
+  checkout as tampered.
 
 ### Performance
 

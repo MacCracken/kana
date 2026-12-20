@@ -37,7 +37,7 @@ format, lint, documentation, coverage, the lock. aarch64 and Windows were emulat
   been asked.
 - `rust-old/` stays until the maintainer deletes it. No tool reads it.
 - **hisab 3.5.0 under cyrius 6.7.24** gives 13 float warnings, in `linalg_ext` and `diffgeo`, which the bridge does not reach. The gate passes
-  warnings from `lib/hisab.cyr` and no other, until the pin moves to hisab's next release, whose tree in work has rewritten those lines.
+  warnings from `lib/hisab.cyr` and no other, until the pin moves to hisab's next release, whose tree in work has rewritten those lines: kana 2.1.1, after that release.
 - **Static data**: hisab's globals bring every suite to some 128 KB, 2.7 KB under the compiler's 128 KiB advisory, which the gate fails on.
   Almost all of it is stdlib and hisab globals that no suite reaches.
 - **`cyrius distlib --all` exits 1**, as it did before the bridge: it compiles each profile bundle without the base bundle that it stands

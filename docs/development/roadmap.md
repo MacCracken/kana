@@ -105,9 +105,16 @@
   - [ ] `is_hermitian(rho, tol)`: hisab's `ComplexMatrix::is_hermitian`, |a_rc − ā_cr|² ≤ tol² for every r ≤ c
   - [ ] `eigenvalues_hermitian(rho)`: hisab's `eigen_hermitian(m, 1e-12, 1000)`, complex Jacobi rotations, in the truth gate beside kana's
     own. `test_eigenvalues_pure_state`
-- [ ] The pin on hisab's release for cyrius 6.7.24, in work in its tree: then no hisab warning is left for `scripts/gates.sh` to pass, and
-  `HISAB_OWN` goes
 - [x] The bridge's benches in `bench-history.csv`, run on a quiet machine; kana's 62 the same as 2.0.1's at the median
+
+## V2.1.1 — hisab's next release
+
+When hisab releases the work in its tree, its move to cyrius 6.7.24 and more repairs.
+
+- [ ] `[deps.hisab] tag` to that release, then `cyrius deps`
+- [ ] No hisab warning left for `scripts/gates.sh` to pass: `HISAB_OWN` goes
+- [ ] `tests/bridge.tcyr` holds hisab's cap and its ComplexMatrix layout: `_KANA_BRIDGE_ENTRIES` and the layout read follow it if either moved
+- [ ] The gates: the truth gate's rows of the bridge pass, and the digest says whether hisab's arithmetic changed a bit; the benches
 
 ## V2.x — Advanced Compilation & Simulation
 
