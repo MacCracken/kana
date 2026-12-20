@@ -4,6 +4,48 @@ All notable changes to kana will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.0.1] — 2026-12-20
+
+P(-1), the audit after the port: [17 findings](docs/audit/2026-12-20-audit.md), all repaired, each with a test that fails on 2.0.0. The results
+that the truth gate holds are the same to the last bit.
+
+### Security
+
+- A JSON document of 35 bytes could end the process: a noise channel of dimension 2^30 or 2^31 was divided by a product that wraps to 0.
+- One of 50 bytes could take all memory: a diagram past 2^28 characters is now `KANA_ERR_OUT_OF_MEMORY` before it is begun.
+- A gate's name from JSON no longer brings control characters into a diagram or the text of an error: they are `?`.
+
+### Changed
+
+- `kana_operator_rx`, `_ry`, `_rz`, `_phase` and `_from_zyz`, and what stands on them, refuse an angle that is not finite, with
+  `KANA_ERR_INVALID_PARAMETER`. They gave a gate of NaNs.
+- `KanaQuantumBuilder` has one field more, ten words and not nine. Code that declares the record needs only to be compiled again; code that
+  reserves its words by hand must reserve ten.
+
+### Fixed
+
+- **The builder**: a handle of one circuit was good in the builder's next one. And a circuit whose memory comes from another allocator than the
+  builder's was freed through the wrong one.
+- **Records that nothing was put in**: copying an empty state crashed, its product with another was a state with no amplitude, and a sample of
+  it was 0. The first gives an empty state, and the others an error. Parts of 2^32 × 0 of an empty density matrix crashed.
+- **Evolution**: an H whose entries are all below some 1e-308 was refused, and one with an entry whose size is past the f64s was taken for
+  Hermitian. One of dimension 0 is refused, as 1.1.1 does.
+- **`kana_operator_is_tensor_product_form`** divides by the largest entry, and not by one that may be mostly rounding.
+- **Diagrams** draw a CNOT only on two qubits and a Toffoli only on three, as 1.1.1 does.
+- A teleportation's correction is added whole or not at all, a client that cannot be made keeps its timeout, and an error in a JSON list of
+  Kraus operators or dissipators names the list.
+
+### Tests
+
+- The fuzzer puts sizes that wrap in place of numbers, and writes each circuit that it reads as OpenQASM and as a diagram.
+
+### Performance
+
+- As fast as 2.0.0: over 62 benches, taken in turn with it, the median ratio is 1.00. Making a rotation takes 6 % longer, some 10 ns, for the
+  check of its angle.
+- [The comparison with 1.1.1](docs/benchmarks-rust-v-cyrius.md) is measured again on an idle machine: a call takes some 6 times the crate's at
+  the median, and not 13.
+
 ## [2.0.0] — 2026-12-20
 
 **Kana is a Cyrius library.** Every module of the Rust crate 1.1.1 is ported but `bridge`, the conversions to hisab's types, which follows. The

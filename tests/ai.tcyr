@@ -33,6 +33,11 @@ fn configs() {
     ok(kana_daimon_client_new(&cl, &c), "a client");
     assert_eq(cl.timeout_ms, 30000, "of 30 s");
     kana_daimon_client_drop(&cl);
+    kana_daimon_client_init(&cl, fail_after_n_allocs(0));
+    cl.timeout_ms = 300;
+    refused(kana_daimon_client_new(&cl, &c), KANA_ERR_OUT_OF_MEMORY, "one that there is no room for");
+    assert_eq(cl.timeout_ms, 300, "is as it was");
+    kana_daimon_client_drop(&cl);
     kana_buf_drop(&b);
     kana_daimon_config_drop(&c);
     kana_hoosh_config_drop(&h);

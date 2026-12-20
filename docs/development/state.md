@@ -4,7 +4,7 @@
 
 ## Version
 
-`VERSION` says **2.0.0**, the port to Cyrius. 1.1.1 was the last Rust release.
+`VERSION` says **2.0.1**: 2.0.0, the port to Cyrius, after its [audit](../audit/2026-12-20-audit.md). 1.1.1 was the last Rust release.
 
 ## The port, 2026-12-20
 
@@ -29,6 +29,7 @@ format, lint, documentation, coverage, the lock. aarch64 and Windows were emulat
 - **`tests/parallel.tcyr` under `cyrius test --win`, on wine**, seen on 2026-12-20 and not explained. Runs that overlapped another wine run
   hung, or ended early. Once, in the gate with no other wine run, its last lines were missing and its exit status 0. The same suite as a plain program
   was whole 8 times of 8 with four at once, and 10 of 10 alone; so was `cyrius test` 10 of 10 alone; and the stdlib's threads by themselves never failed.
+  In the audit of 2.0.0 it did not come back: 32 runs of 32 were whole, two at a time, in prefixes of their own and in one that they shared.
   The gate keeps wine in one lane and fails when a suite has no summary. Not tried on Windows itself.
 - **The decisions marked †** in [ADR 0004](../adr/0004-cyrius-port-rust-spec-accuracy-reference.md) are the family's defaults, and nobody has
   been asked.

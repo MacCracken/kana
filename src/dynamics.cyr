@@ -147,6 +147,7 @@ fn kana_hamiltonian_evolution_operator(out: *KanaOperator, h: *KanaHamiltonian, 
     #endif
     if (f64_is_finite(t) == 0) { return _kana_invalid(err, "time step {} is not finite", t); }
     var n = h.op.dim;
+    if (n <= 0) { return _kana_invalid(err, "operator dimension must be > 0"); }
     var m: *f64 = _kana_f64s(h.op.elements.ptr);
     var next: KanaOperator;
     kana_operator_init(&next, out.elements.owner);
@@ -173,6 +174,7 @@ fn _kana_is_hermitian(m: *f64, n): i64 {
         top = _kana_max(top, _kana_hypot(m[2 * k], m[2 * k + 1]));
         k = k + 1;
     }
+    if (f64_is_finite(top) == 0) { top = F64_MAX; }        # an entry whose size is past the largest f64
     var tol: f64 = _KANA_HERMITIAN_TOLERANCE * top;
     var i = 0;
     while (i < n) {
@@ -546,6 +548,7 @@ fn kana_hamiltonian_from_json(out: *KanaHamiltonian, p, n, err: *KanaError = 0):
     if (e == KANA_ERR_NONE) { list = _kana_json_array(&r, _kana_json_field(&r, v, 1, "dissipators"), -1); }
     var k = 0;
     while (k < bayan_json_v_arr_len(list) && e == KANA_ERR_NONE) {
+        if (r.code == KANA_ERR_NONE) { r.name = "dissipators"; }      # and not the field read last, in the one before
         var pair = _kana_json_array(&r, bayan_json_v_arr_get(list, k), 2);
         var rate: f64 = _kana_json_f64(&r, bayan_json_v_arr_get(pair, 0));
         e = _kana_json_hamiltonian_part(&r, bayan_json_v_arr_get(pair, 1), &read, 0, rate, err);

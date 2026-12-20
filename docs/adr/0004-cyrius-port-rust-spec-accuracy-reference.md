@@ -33,6 +33,6 @@ port process."
 
 - **Positive** — nothing in the repository needs a Rust toolchain, and results are the same to the last bit on x86_64 ELF,
   x86_64 PE and aarch64.
-- **Negative** — a call costs some 13 times what it did at the median, and from 2 to 39 times ([benchmarks](../benchmarks-rust-v-cyrius.md)).
+- **Negative** — a call costs some 6 times what it did at the median, and 10 at most ([benchmarks](../benchmarks-rust-v-cyrius.md)).
 - **Neutral** — `rust-old/` can be deleted whenever the maintainer says: the one thing that the tooling needs of it, the names of
   its tests, is recorded in `scripts/oracle/rust_tests.txt`.

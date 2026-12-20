@@ -452,6 +452,27 @@ fn kak_hidden() {
     return 0;
 }
 
+# An angle that is not finite is no gate's, and leaves the output as it was.
+fn angles() {
+    test_group("angles that are not finite");
+    var u: KanaOperator;
+    var err: KanaError;
+    kana_operator_init(&u);
+    kana_error_init(&err);
+    ok(kana_operator_pauli_x(&u), "X");
+    refused(kana_operator_rx(&u, F64_NAN, &err), KANA_ERR_INVALID_PARAMETER, "Rx of a NaN");
+    assert_streq(text_of(&err), "invalid parameter: angle NaN is not finite", "... says so");
+    refused(kana_operator_ry(&u, F64_INFINITY), KANA_ERR_INVALID_PARAMETER, "Ry of an infinity");
+    refused(kana_operator_rz(&u, -F64_INFINITY), KANA_ERR_INVALID_PARAMETER, "Rz of one below 0");
+    refused(kana_operator_phase(&u, F64_NAN), KANA_ERR_INVALID_PARAMETER, "a phase");
+    refused(kana_operator_from_zyz(&u, 0.0, 0.0, F64_NAN, 0.0), KANA_ERR_INVALID_PARAMETER, "a NaN for γ");
+    refused(kana_operator_from_zyz(&u, 0.0, F64_MAX, 0.0, F64_MAX), KANA_ERR_INVALID_PARAMETER, "β + δ past the f64s");
+    assert_entry(kana_operator_elements(&u), 2, 0, 1, 1.0, 0.0, 0.0, "and X is still there");
+    kana_error_drop(&err);
+    kana_operator_drop(&u);
+    return 0;
+}
+
 # Which 4 × 4 operators are a product of two 2 × 2.
 fn product_form() {
     test_group("the form of a product");
@@ -479,6 +500,36 @@ fn product_form() {
     assert_eq(kana_operator_is_tensor_product_form(&b), 0, "nor any 2 × 2");
     ok(kana_operator_new(&a, 4, floats(32), 16), "0");
     assert_eq(kana_operator_is_tensor_product_form(&a), 1, "0 is one");
+    # I ⊗ B but for an entry at the tolerance, in a block that is otherwise 0.
+    var near: *f64 = floats(32);
+    near[0] = 0.00000002;
+    near[2] = 1.0;
+    near[8] = 1.0;
+    near[20] = 0.00000002;
+    near[22] = 1.0;
+    near[28] = 1.0;
+    near[4] = 0.00000001;
+    ok(kana_operator_new(&a, 4, near, 16), "I ⊗ B, nearly");
+    assert_eq(kana_operator_is_tensor_product_form(&a), 1, "is one to the tolerance");
+    # Whose first entry is hardly more than the tolerance, with the rounding of a long calculation on another.
+    var m: f64[8];
+    memset(&m, 0, 64);
+    m[0] = 0.96;
+    m[2] = 0.28;
+    m[4] = -0.28;
+    m[6] = 0.96;
+    ok(kana_operator_new(&a, 2, &m, 4), "a rotation");
+    m[0] = 0.000000012;
+    m[2] = 1.0;
+    m[4] = -1.0;
+    m[6] = 0.000000012;
+    ok(kana_operator_new(&b, 2, &m, 4), "one by a quarter turn, nearly");
+    kana_operator_tensor_product(&a, &a, &b);
+    var e: *f64 = kana_operator_elements(&a);
+    e[20] = e[20] + 0.0000000000001;
+    assert_eq(kana_operator_is_tensor_product_form(&a), 1, "a product to 1e-13");
+    e[22] = e[22] + 0.0000001;
+    assert_eq(kana_operator_is_tensor_product_form(&a), 0, "... and one to 1e-7 only is none");
     kana_operator_drop(&a);
     kana_operator_drop(&b);
     return 0;
@@ -631,6 +682,7 @@ fn main(): i64 {
     zyz();
     kak_known();
     kak_hidden();
+    angles();
     product_form();
     sparse();
     starved();

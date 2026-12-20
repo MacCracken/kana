@@ -120,6 +120,12 @@ fn processes() {
     refuses(&ch, read, write, "{\"kraus_ops\":[[[1.0,0.0],[0.0,0.0],[0.0,0.0],[1.0,0.0],[0.0,0.0]],"
       + "[[0.0,0.0],[0.0,0.0],[0.0,0.0]]],\"dim\":2}",
       "deserialize error: invalid state dimension: expected 4, got 5");
+    refuses(&ch, read, write, "{\"kraus_ops\":[[[0.5,\"x\"]]],\"dim\":1}",
+      "deserialize error: kraus_ops: expected a number");
+    # 16 d² is 0 in an i64 for this one.
+    refuses(&ch, read, write, "{\"kraus_ops\":[],\"dim\":1073741824}",
+      "deserialize error: invalid parameter: Kraus operators not trace-preserving: Σ E†E[0,0] = (0.000000, 0.000000),"
+      + " expected (1, 0)");
     ok(kana_operator_pauli_z(&op), "Z");
     ok(kana_hamiltonian_new(&h, &op), "an energy");
     var closed = "{\"operator\":" + "{\"elements\":[[1.0,0.0],[0.0,0.0],[0.0,0.0],[-1.0,0.0]],\"dim\":2}"
@@ -135,6 +141,10 @@ fn processes() {
     refuses(&h, &kana_hamiltonian_from_json, &kana_hamiltonian_to_json,
       "{\"operator\":{\"elements\":[[1,0]],\"dim\":1},"
       + "\"dissipators\":[[0.5]]}", "deserialize error: dissipators: expected an array of its length");
+    refuses(&h, &kana_hamiltonian_from_json, &kana_hamiltonian_to_json,
+      "{\"operator\":{\"elements\":[[1,0]],\"dim\":1},"
+      + "\"dissipators\":[[0.5,{\"elements\":[[1,0]],\"dim\":1}],[\"x\",{\"elements\":[[1,0]],\"dim\":1}]]}",
+      "deserialize error: dissipators: expected a number");
     kana_channel_drop(&ch);
     kana_hamiltonian_drop(&h);
     kana_operator_drop(&op);

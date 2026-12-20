@@ -147,6 +147,9 @@ fn samples_agree() {
     assert(b.len == n && memeq(a.ptr, b.ptr, 8 * n) == 1, "the same 40,000");
     ok(kana_sample_par(&b, &s, rs, 10), "only ten");
     assert(b.len == 10 && memeq(a.ptr, b.ptr, 80) == 1, "... the same");
+    var none: KanaStateVector;
+    kana_state_init(&none);
+    refused(kana_sample_par(&b, &none, rs, n), KANA_ERR_DIVISION_BY_ZERO, "of a state with no amplitude");
     rs[39999] = 1.0;
     refused(kana_sample_par(&b, &s, rs, n), KANA_ERR_INVALID_PARAMETER, "1 is no random number");
     kana_buf_drop(&a);

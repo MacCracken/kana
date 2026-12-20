@@ -518,11 +518,17 @@ fn kana_circuit_teleportation(out: *KanaCircuit, err: *KanaError = 0): i64 {
     return _kana_circuit_take(out, &c, e);
 }
 
-# Adds the gates on qubit 2 that finish a teleportation in which qubits 0 and 1 were measured as m0 and m1.
+# Adds the gates on qubit 2 that finish a teleportation in which qubits 0 and 1 were measured as m0 and m1: all of them,
+# or none when there is an error.
 fn kana_circuit_teleportation_correction(c: *KanaCircuit, m0, m1, err: *KanaError = 0): i64 {
+    var before = c.gates.len;
     var e = KANA_ERR_NONE;
     if (m1 == 1) { e = kana_circuit_pauli_x(c, 2, err); }
     if (m0 == 1 && e == KANA_ERR_NONE) { e = kana_circuit_pauli_z(c, 2, err); }
+    if (e != KANA_ERR_NONE && c.gates.len > before) {
+        kana_gate_drop(_kana_gate_at(c, before));
+        c.gates.len = before;
+    }
     return e;
 }
 
@@ -974,11 +980,7 @@ fn _kana_qasm_unsupported(out: *KanaBuf, g: *KanaGate): i64 {
     var e = _kana_buf_cstr(out, "// unsupported: ");
     var at = out.len;
     e = e | _kana_buf_append(out, g.name.ptr, g.name.len, 1);
-    while (at < out.len) {
-        var b = load8(out.ptr + at);
-        if (b < 32 || b == 127) { store8(out.ptr + at, 63); }
-        at = at + 1;
-    }
+    _kana_buf_plain(out, at);
     e = e | _kana_buf_cstr(out, " ") | _kana_qasm_targets(out, g) | _kana_buf_cstr(out, "\n");
     #ifdef KANA_LOGGING
     _kana_event(SK_WARN, "gate has no OpenQASM 2.0 equivalent gate={s}", _kana_gate_text(g), 0);
@@ -1172,16 +1174,27 @@ fn _kana_qasm_controlled(out: *KanaBuf, c, t, u: *f64): i64 {
 
 # ── the diagram ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
+# The most characters of a diagram: some 800 MB.
+const _KANA_DIAGRAM_MAX = 268435456;
+
 # Appends a diagram of the circuit to `out`, a line for each qubit and a column for each gate:
 #
 #     q0: ──H──●──M──
 #     q1: ─────X─────
 #
-# Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+# A control character in a gate's name is written as `?`. Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as
+# it was; a diagram of more than _KANA_DIAGRAM_MAX characters is not begun, as a short JSON document can ask for one.
 fn kana_circuit_display(c: *KanaCircuit, out: *KanaBuf): i64 {
     var before = out.len;
     var e = KANA_ERR_NONE;
     var widest = _kana_digits(c.num_qubits - 1);
+    var line = widest + 5;                       # `q`, the number, `: ─` and the line's end
+    var each = 0;
+    while (each < c.gates.len) {
+        line = line + _kana_diagram_width(_kana_gate_at(c, each)) + 1;
+        each = each + 1;
+    }
+    if (c.num_qubits > _KANA_DIAGRAM_MAX / line) { return KANA_ERR_OUT_OF_MEMORY; }
     var q = 0;
     while (q < c.num_qubits && e == KANA_ERR_NONE) {
         if (c.gates.len == 0) {
@@ -1256,9 +1269,9 @@ fn _kana_diagram_label(g: *KanaGate, q): cstring {
         return "──";
     }
     if (_kana_gate_measures(g) == 1) { return "M─"; }
-    if (_kana_gate_is(g, "CNOT") == 1 || _kana_gate_is(g, "Toffoli") == 1) {
-        if (g.count > 1 && at == g.count - 1) { return "X─"; }
-        if (g.count > 1) { return "●─"; }
+    if ((g.count == 2 && _kana_gate_is(g, "CNOT") == 1) || (g.count == 3 && _kana_gate_is(g, "Toffoli") == 1)) {
+        if (at == g.count - 1) { return "X─"; }
+        return "●─";
     }
     if (g.count == 2) {
         if (_kana_gate_is(g, "CZ") == 1) { return "●─"; }
@@ -1273,9 +1286,9 @@ fn _kana_diagram_label(g: *KanaGate, q): cstring {
     return _kana_gate_text(g);
 }
 
-# Appends qubit q's label in the gate's column, filled up to the column's widest, and the line that leads on.
+# How many characters the widest label in the gate's column has, at least 2.
 #must_use
-fn _kana_diagram_cell(out: *KanaBuf, g: *KanaGate, q): i64 {
+fn _kana_diagram_width(g: *KanaGate): i64 {
     var width = 2;
     var k = 0;
     while (k < g.count) {
@@ -1283,8 +1296,17 @@ fn _kana_diagram_cell(out: *KanaBuf, g: *KanaGate, q): i64 {
         if (n > width) { width = n; }
         k = k + 1;
     }
+    return width;
+}
+
+# Appends qubit q's label in the gate's column, filled up to the column's widest, and the line that leads on.
+#must_use
+fn _kana_diagram_cell(out: *KanaBuf, g: *KanaGate, q): i64 {
     var label = _kana_diagram_label(g, q);
-    return _kana_buf_cstr(out, label) | _kana_repeat(out, "─", width - _kana_characters(label) + 1);
+    var at = out.len;
+    var e = _kana_buf_cstr(out, label);
+    _kana_buf_plain(out, at);
+    return e | _kana_repeat(out, "─", _kana_diagram_width(g) - _kana_characters(label) + 1);
 }
 
 # ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────

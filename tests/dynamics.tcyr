@@ -64,8 +64,22 @@ fn closed() {
         assert_below(_kana_unitarity_deviation(m, 2), 0.000000000000001, "unitary");
         k = k + 1;
     }
+    # An energy whose inverse is no f64, for a time as long: 2^-1040 X for 2^1000.
+    var tiny: *f64 = floats(8);
+    tiny[2] = _kana_half_pow(1040);
+    tiny[4] = _kana_half_pow(1040);
+    ok(kana_operator_new(&u, 2, tiny, 4), "2^-1040 X");
+    ok(kana_hamiltonian_new(&h, &u), "as an energy");
+    ok(kana_hamiltonian_evolution_operator(&u, &h, 1.0 / _kana_half_pow(1000)), "for 2^1000");
+    assert_entry(kana_operator_elements(&u), 2, 0, 0, 1.0, 0.0, 0.0000000000000004, "cos 2^-40");
+    assert_entry(kana_operator_elements(&u), 2, 0, 1, 0.0, -_kana_half_pow(40), _kana_half_pow(90), "-i sin 2^-40");
+    pauli(&h, 0);
     var err: KanaError;
     kana_error_init(&err);
+    var none: KanaHamiltonian;
+    kana_hamiltonian_init(&none);
+    refused(kana_hamiltonian_evolution_operator(&u, &none, 1.0, &err), KANA_ERR_INVALID_PARAMETER, "no energy at all");
+    assert_streq(text_of(&err), "invalid parameter: operator dimension must be > 0", "... says so");
     refused(kana_hamiltonian_evolution_operator(&u, &h, F64_NAN, &err), KANA_ERR_INVALID_PARAMETER, "no time at all");
     assert_streq(text_of(&err), "invalid parameter: time step NaN is not finite", "... says so");
     # However long, the norm stays.
@@ -146,6 +160,16 @@ fn losing() {
     pauli(&h, 2);
     big = ganita_f64_pow_cr(10.0, 308.0);
     ok(kana_hamiltonian_evolution_operator(&u, &h, big), "Z for 1e308 is only a phase");
+    # An entry whose size is past the f64s, though its parts are not: x (1 + i)|0⟩⟨1| for 2^-1000.
+    m[2] = 0.9 * F64_MAX;
+    m[3] = 0.9 * F64_MAX;
+    m[7] = 0.0;
+    ok(kana_operator_new(&op, 2, m, 4), "the largest there is");
+    ok(kana_hamiltonian_new(&h, &op), "as an energy");
+    ok(kana_hamiltonian_evolution_operator(&u, &h, _kana_half_pow(1000)), "for 2^-1000");
+    want = m[2] * _kana_half_pow(1000);
+    assert_entry(kana_operator_elements(&u), 2, 0, 1, want, -want, 0.0, "is 1 + x t (1 - i)|0⟩⟨1|");
+    assert_entry(kana_operator_elements(&u), 2, 1, 0, 0.0, 0.0, 0.0, "and is not taken for Hermitian");
     kana_state_drop(&s);
     kana_operator_drop(&op);
     kana_operator_drop(&u);

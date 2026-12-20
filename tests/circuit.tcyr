@@ -718,6 +718,28 @@ fn diagrams() {
     var text = diagram(&c);
     assert_eq(memeq(text, " q0: ─●──\n q1: ─│──\n", 34), 1, "numbers to the right");
     assert_eq(has(text, "\nq10: ─X──"), 1, "... of the longest");
+    # A name is drawn as the gate it names only on as many qubits as that is on.
+    var odd = "{\"num_qubits\":3,\"gates\":[{\"name\":\"CNOT\",\"targets\":[0,1,2]},"
+        + "{\"name\":\"Toffoli\",\"targets\":[0,1]}]}";
+    ok(kana_circuit_from_json(&c, odd, strlen(odd)), "a CNOT on three and a Toffoli on two");
+    assert_streq(diagram(&c), "q0: ─CNOT─Toffoli─\nq1: ─CNOT─Toffoli─\nq2: ─CNOT─────────", "are drawn by their names");
+    # What a JSON document can bring: a name that speaks to a terminal, and more lines than there is room for.
+    var doc = "{\"num_qubits\":1,\"gates\":[{\"name\":\"\\u001b[1m\\n\\u009bé\",\"targets\":[0]}]}";
+    ok(kana_circuit_from_json(&c, doc, strlen(doc)), "a name of control characters");
+    assert_streq(diagram(&c), "q0: ─?[1m???é─", "which become ?");
+    var s: KanaStateVector;
+    var err: KanaError;
+    kana_state_init(&s);
+    kana_error_init(&err);
+    refused(kana_circuit_execute(&s, &c, &err), KANA_ERR_INVALID_PARAMETER, "it cannot be run");
+    assert_eq(has(text_of(&err), "gate '?[1m???é' has no operator"), 1, "... and the reason has none of them either");
+    kana_error_drop(&err);
+    doc = "{\"num_qubits\":1000000000000000000,\"gates\":[]}";
+    ok(kana_circuit_from_json(&c, doc, strlen(doc)), "10^18 qubits");
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    refused(kana_circuit_display(&c, &b), KANA_ERR_OUT_OF_MEMORY, "have no diagram");
+    assert_eq(b.cap, 0, "nor is one begun");
     kana_operator_drop(&op);
     kana_circuit_drop(&c);
     return 0;
@@ -753,6 +775,17 @@ fn starved() {
     }
     ok(e, "until there is enough");
     kana_circuit_drop(&o);
+    grants = 0;
+    e = KANA_ERR_OUT_OF_MEMORY;
+    while (e == KANA_ERR_OUT_OF_MEMORY && grants < 20) {
+        kana_circuit_init(&o, 3, fail_after_n_allocs(grants));
+        e = kana_circuit_teleportation_correction(&o, 1, 1);
+        if (e != KANA_ERR_NONE) { assert_eq(o.gates.len, 0, "half of a correction is not left"); }
+        if (e == KANA_ERR_NONE) { assert_eq(o.gates.len, 2, "X and Z"); }
+        kana_circuit_drop(&o);
+        grants = grants + 1;
+    }
+    ok(e, "until there is enough");
     kana_state_init(&s, fail_after_n_allocs(0));
     refused(kana_circuit_execute(&s, &c), KANA_ERR_OUT_OF_MEMORY, "a run");
     kana_buf_init(&b, fail_after_n_allocs(1));

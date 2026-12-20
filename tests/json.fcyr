@@ -74,12 +74,13 @@ fn circuit_init(c: *KanaCircuit, owner): i64 {
 # Fills `buf` with a damaged document of type k. Returns its length.
 fn damaged(buf, k): i64 {
     var text = seed(k);
+    if (k == 3 && below(4) == 0) { text = "{\"kraus_ops\":[],\"dim\":1}"; }
     var n = strlen(text);
     memcpy(buf, text, n);
     var edits = below(4);
     while (edits > 0) {
         var at = below(n);
-        var how = below(5);
+        var how = below(6);
         if (how == 0) { store8(buf + at, below(256)); }
         if (how == 1) { store8(buf + at, load8("0123456789-+.eE[]{},:\"\\ntf" + below(26))); }
         if (how == 2) { n = at + 1; }
@@ -93,9 +94,58 @@ fn damaged(buf, k): i64 {
             while (i < n - 1) { store8(buf + i, load8(buf + i + 1)); i = i + 1; }
             n = n - 1;
         }
+        if (how == 5 && n < 300) { n = number_changed(buf, n, at); }
         edits = edits - 1;
     }
     return n;
+}
+
+# An integer at which a size may go wrong.
+fn edge(): cstring {
+    match below(12) {
+        0 => { return "0"; }
+        1 => { return "-1"; }
+        2 => { return "2"; }
+        3 => { return "46341"; }
+        4 => { return "1073741824"; }
+        5 => { return "2147483648"; }
+        6 => { return "3037000499"; }
+        7 => { return "3037000500"; }
+        8 => { return "4294967296"; }
+        9 => { return "4611686018427387904"; }
+        10 => { return "9223372036854775807"; }
+        _ => { return "18446744073709551616"; }
+    }
+    return "";
+}
+
+# Puts such an integer in place of the next digits from `at` on. Returns the document's length.
+fn number_changed(buf, n, at): i64 {
+    while (at < n && (load8(buf + at) < 48 || load8(buf + at) > 57)) { at = at + 1; }
+    if (at == n) { return n; }
+    var end = at;
+    while (end < n && load8(buf + end) >= 48 && load8(buf + end) <= 57) { end = end + 1; }
+    var rest: i64[64];
+    memcpy(&rest, buf + end, n - end);
+    var number = edge();
+    memcpy(buf + at, number, strlen(number));
+    memcpy(buf + at + strlen(number), &rest, n - end);
+    return at + strlen(number) + n - end;
+}
+
+# Writes a circuit that was read as OpenQASM and as a diagram, in which there is then no control character.
+fn written(c: *KanaCircuit): i64 {
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    var e = kana_circuit_to_qasm(c, &b);
+    if (c.num_qubits < 100 || c.num_qubits > 4294967295) { e = e | kana_circuit_display(c, &b); }
+    expect(e == KANA_ERR_NONE || e == KANA_ERR_OUT_OF_MEMORY, "a circuit cannot be written");
+    var k = 0;
+    while (k < b.len) {
+        expect(load8(b.ptr + k) == 10 || (load8(b.ptr + k) >= 32 && load8(b.ptr + k) != 127), "a control character");
+        k = k + 1;
+    }
+    return kana_buf_drop(&b);
 }
 
 # Reads one input into a record of type k, which holds its seed, and keeps the promises.
@@ -126,6 +176,7 @@ fn once(k, buf, n, short_of): i64 {
             expect(fncall4(part(k, 2), &x, second.ptr, second.len, 0) == KANA_ERR_NONE, "what it wrote is refused");
         }
         fncall2(part(k, 3), &x, &first);
+        if (k == 5) { written(&x); }
     } else {
         expect(err.code == e, "a refusal gives no reason");
         expect(e == KANA_ERR_DESERIALIZE || e == KANA_ERR_OUT_OF_MEMORY, "a refusal of another kind");

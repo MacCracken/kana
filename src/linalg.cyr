@@ -367,24 +367,26 @@ fn _kana_small_eigenvalues(out: *f64, a: *f64, n, amax: f64): i64 {
 # to the columns of `v`, unless it is 0.
 fn _kana_jacobi(m: *f64, v: *f64, a: *f64, n, amax: f64): i64 {
     var inv: f64 = 1.0;
-    if (amax > 0.0) { inv = 1.0 / amax; }
+    var up: f64 = 1.0;                           # a power of two, without which 1/amax could be infinite
+    if (amax < _kana_half_pow(1000)) { up = 1.0 / _kana_half_pow(600); }
+    if (amax > 0.0) { inv = 1.0 / (amax * up); }
     var frob: f64 = 0.0;
     var i = 0;
     while (i < n) {
-        var d: f64 = a[2 * (i * n + i)] * inv;
+        var d: f64 = a[2 * (i * n + i)] * up * inv;
         m[2 * (i * n + i)] = d;
         m[2 * (i * n + i) + 1] = 0.0;
         frob = frob + d * d;
         var j = i + 1;
         while (j < n) {
-            var up = 2 * (i * n + j);
-            var down = 2 * (j * n + i);
-            var re: f64 = 0.5 * (a[up] * inv + a[down] * inv);
-            var im: f64 = 0.5 * (a[up + 1] * inv - a[down + 1] * inv);
-            m[up] = re;
-            m[up + 1] = im;
-            m[down] = re;
-            m[down + 1] = -im;
+            var here = 2 * (i * n + j);
+            var there = 2 * (j * n + i);
+            var re: f64 = 0.5 * (a[here] * up * inv + a[there] * up * inv);
+            var im: f64 = 0.5 * (a[here + 1] * up * inv - a[there + 1] * up * inv);
+            m[here] = re;
+            m[here + 1] = im;
+            m[there] = re;
+            m[there + 1] = -im;
             frob = frob + 2.0 * (re * re + im * im);
             j = j + 1;
         }

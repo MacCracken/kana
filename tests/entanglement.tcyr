@@ -543,6 +543,10 @@ fn processes() {
     refused(kana_channel_new(&ch, 2, m, 0), KANA_ERR_INVALID_PARAMETER, "no operator");
     refused(kana_channel_new(&ch, 0, m, 1), KANA_ERR_INVALID_PARAMETER, "no dimension");
     refused(kana_channel_new(&ch, 2, m, -1), KANA_ERR_INVALID_PARAMETER, "fewer operators than none");
+    # 16 d² is 0 in an i64 for these.
+    refused(kana_channel_new(&ch, 1 << 30, m, 0), KANA_ERR_INVALID_PARAMETER, "no operator, of dimension 2^30");
+    refused(kana_channel_new(&ch, 1 << 31, m, 0), KANA_ERR_INVALID_PARAMETER, "... 2^31");
+    refused(kana_channel_new(&ch, 1 << 31, m, 1), KANA_ERR_OUT_OF_MEMORY, "one of that dimension");
     kana_error_drop(&err);
     kana_channel_drop(&ch);
     kana_density_drop(&choi);
@@ -581,6 +585,25 @@ fn starved() {
     return 0;
 }
 
+# Parts whose product is 0 while the square of one is more than an i64 holds.
+fn empty_parts() {
+    test_group("parts of nothing");
+    var none: KanaDensityMatrix;
+    var out: KanaDensityMatrix;
+    var x: f64 = 7.0;
+    kana_density_init(&none);
+    kana_density_init(&out);
+    refused(kana_density_partial_trace_b(&out, &none, 1 << 32, 0), KANA_ERR_INVALID_PARAMETER, "2^32 × 0");
+    refused(kana_mutual_information(&x, &none, 1 << 32, 0), KANA_ERR_INVALID_PARAMETER, "what they have in common");
+    refused(kana_mutual_information(&x, &none, 0, 1 << 32), KANA_ERR_INVALID_PARAMETER, "... 0 × 2^32");
+    assert_same(x, 7.0, "and nothing was written");
+    ok(kana_density_partial_trace_b(&out, &none, 2, 0), "2 × 0");
+    assert_entry(kana_density_elements(&out), 2, 1, 1, 0.0, 0.0, 0.0, "is a 2 × 2 of zeros");
+    kana_density_drop(&none);
+    kana_density_drop(&out);
+    return 0;
+}
+
 # Runs the suite.
 fn main(): i64 {
     var live = begin();
@@ -594,6 +617,7 @@ fn main(): i64 {
     noise();
     processes();
     starved();
+    empty_parts();
     return finish(live);
 }
 

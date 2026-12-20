@@ -11,7 +11,7 @@
 #     kana_builder_cx(&b, &q, &q + sizeof(KanaQubit), &err);
 #     kana_builder_build(&circuit, &b, &q, 2, &err);
 
-# A handle of one qubit: the wire it is on, how many handles that wire had before it, and the builder it is of.
+# A handle of one qubit: the wire it is on, its number among all that its builder has given out, and that builder.
 struct KanaQubit { wire; ticket; builder; }
 
 # The result that measuring a qubit will have: which qubit it was.
@@ -22,10 +22,12 @@ struct KanaClassicalBit { qubit; }
 struct KanaQuantumBuilder {
     circuit: KanaCircuit;
     tickets: KanaBuf;          # for each wire, the ticket of the one handle that is good
+    issued;                    # the last ticket given out. It only grows, so no circuit's handle is good in the next
 }
 
 # Makes `b` a new builder with no qubit, its memory to come from the Allocator `owner` (0: the freelist).
 fn kana_builder_init(b: *KanaQuantumBuilder, owner = 0): i64 {
+    b.issued = 0;
     kana_buf_init(_kana_builder_tickets(b), owner);
     return kana_circuit_init(_kana_builder_circuit(b), 0, owner);
 }
@@ -69,8 +71,8 @@ fn kana_builder_new(b: *KanaQuantumBuilder, qubits: *KanaQubit, n, err: *KanaErr
     while (k < n) {
         var q: *KanaQubit = _kana_qubit_at(qubits, k);
         q.wire = k;
-        q.ticket = 0;
         q.builder = b;
+        _kana_renew(b, q);
         k = k + 1;
     }
     return KANA_ERR_NONE;
@@ -87,9 +89,10 @@ fn _kana_check_handle(b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError): i
     return KANA_ERR_NONE;
 }
 
-# Uses up the handle `q`, which is good, and makes it the fresh one.
+# Uses up the handle that the wire of `q` had, and makes `q` the fresh one.
 fn _kana_renew(b: *KanaQuantumBuilder, q: *KanaQubit): i64 {
-    q.ticket = q.ticket + 1;
+    b.issued = b.issued + 1;
+    q.ticket = b.issued;
     store64(b.tickets.ptr + 8 * q.wire, q.ticket);
     return KANA_ERR_NONE;
 }
@@ -230,18 +233,22 @@ fn kana_builder_build(out: *KanaCircuit, b: *KanaQuantumBuilder, qubits: *KanaQu
     while (k < n && e == KANA_ERR_NONE) {        # a handle that is given twice is used up the first time
         var q: *KanaQubit = _kana_qubit_at(qubits, k);
         e = _kana_check_handle(b, q, err);
-        if (e == KANA_ERR_NONE) { store64(b.tickets.ptr + 8 * q.wire, -1); }
-        k = k + 1;
+        if (e == KANA_ERR_NONE) {
+            store64(b.tickets.ptr + 8 * q.wire, -1);
+            k = k + 1;
+        }
     }
+    var c: *KanaCircuit = _kana_builder_circuit(b);
+    if (e == KANA_ERR_NONE && out.gates.owner != c.gates.owner) { e = kana_circuit_clone(out, c, err); }
     if (e != KANA_ERR_NONE) {
-        while (k > 1) {                          # those before it are good again
+        while (k > 0) {                          # the k handles that were used up are good again
             k = k - 1;
-            var r: *KanaQubit = _kana_qubit_at(qubits, k - 1);
+            var r: *KanaQubit = _kana_qubit_at(qubits, k);
             store64(b.tickets.ptr + 8 * r.wire, r.ticket);
         }
         return e;
     }
-    _kana_circuit_take(out, _kana_builder_circuit(b), KANA_ERR_NONE);
-    b.circuit.num_qubits = 0;
+    if (out.gates.owner == c.gates.owner) { _kana_circuit_take(out, c, KANA_ERR_NONE); }
+    kana_circuit_drop(c);
     return kana_buf_drop(_kana_builder_tickets(b));
 }

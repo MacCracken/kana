@@ -45,8 +45,9 @@ fn _kana_state_take(out: *KanaStateVector, next: *KanaBuf, n): i64 {
     return _kana_buf_move(_kana_state_buf(out), next);
 }
 
-# Makes `out` a copy of `s`.
+# Makes `out` a copy of `s`. One with no amplitude makes it one with none.
 fn kana_state_clone(out: *KanaStateVector, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    if (s.amps.len == 0) { return kana_state_drop(out); }
     return _kana_state_copy(out, _kana_f64s(s.amps.ptr), s.num_qubits, err);
 }
 
@@ -304,6 +305,7 @@ fn kana_state_inner_product(out: *KanaComplex, a: *KanaStateVector, b: *KanaStat
 fn kana_state_tensor_product(out: *KanaStateVector, a: *KanaStateVector, b: *KanaStateVector,
   err: *KanaError = 0): i64 {
     var n = a.num_qubits + b.num_qubits;
+    if (a.amps.len == 0 || b.amps.len == 0) { return _kana_invalid(err, "a state with no amplitude has no product"); }
     if (n > KANA_MAX_QUBITS) {
         return _kana_invalid(err, "tensor product has {i} qubits (maximum {i})", n, KANA_MAX_QUBITS);
     }
@@ -361,10 +363,18 @@ fn _kana_cdf_sums(cdf: *KanaCdf): *KanaBuf {
     return cdf;
 }
 
-# Fills `cdf`, a new one, for `s`.
+# KANA_ERR_NONE when `s` has an amplitude, and so an outcome.
+fn _kana_check_outcome(s: *KanaStateVector, err: *KanaError): i64 {
+    if (s.amps.len > 0) { return KANA_ERR_NONE; }
+    return _kana_division_by_zero(err, "a state with no amplitude has no outcome", 0, 0);
+}
+
+# Fills `cdf`, a new one, for `s`. An error leaves nothing in it to drop.
 fn _kana_cdf(cdf: *KanaCdf, s: *KanaStateVector, err: *KanaError): i64 {
     cdf.last = 0;
     kana_buf_init(_kana_cdf_sums(cdf), s.amps.owner);
+    var e = _kana_check_outcome(s, err);
+    if (e != KANA_ERR_NONE) { return e; }
     if (_kana_buf_zeroed(_kana_cdf_sums(cdf), s.amps.len, 8) != KANA_ERR_NONE) { return _kana_no_memory(err); }
     var sums: *f64 = _kana_f64s(cdf.sums.ptr);
     var running: f64 = 0.0;
@@ -383,7 +393,6 @@ fn _kana_cdf(cdf: *KanaCdf, s: *KanaStateVector, err: *KanaError): i64 {
 #must_use
 fn _kana_cdf_sample(cdf: *KanaCdf, r: f64): i64 {
     var n = cdf.sums.len;
-    if (n == 0) { return 0; }
     var sums: *f64 = _kana_f64s(cdf.sums.ptr);
     var target: f64 = r * sums[n - 1];
     var low = 0;
@@ -400,6 +409,7 @@ fn _kana_cdf_sample(cdf: *KanaCdf, r: f64): i64 {
 # `out` the state after it, that basis state.
 fn kana_state_measure(outcome: *i64, out: *KanaStateVector, s: *KanaStateVector, r: f64, err: *KanaError = 0): i64 {
     var e = _kana_check_random(&r, 1, err);
+    if (e == KANA_ERR_NONE) { e = _kana_check_outcome(s, err); }
     if (e != KANA_ERR_NONE) { return e; }
     var target: f64 = r * _kana_weight(s.amps.ptr, s.amps.len);
     var running: f64 = 0.0;
@@ -414,7 +424,6 @@ fn kana_state_measure(outcome: *i64, out: *KanaStateVector, s: *KanaStateVector,
         }
         i = i + 1;
     }
-    if (s.amps.len == 0) { return _kana_division_by_zero(err, "a state with no amplitude has no outcome", 0, 0); }
     e = _kana_state_basis(out, s.num_qubits, found, err);
     if (e == KANA_ERR_NONE) { outcome[0] = found; }
     return e;

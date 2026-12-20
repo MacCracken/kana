@@ -17,6 +17,9 @@ Names and calling conventions are in the [migration guide](../guides/migration-2
 | A6 | `concurrence_pure` | underflows to 0 below some 1e-162 | does not |
 | A7 | `estimate_pauli_expectations` | counts past 2^53 rounded before they are subtracted | after |
 | A8 | transcendentals | glibc's, which misround a few arguments in a thousand | correctly rounded |
+| A9 | eigenvalues, and so e^(−iHt), of a matrix whose largest entry is below some 1e-308 | NaN | scaled first (2.0.1) |
+| A10 | `evolution_operator` of an H with an entry whose size is past the f64s | any is taken for Hermitian | only one that is (2.0.1) |
+| A11 | `is_tensor_product_form` | divides by the first entry past 1e-8, which may be mostly rounding | by the largest (2.0.1) |
 
 ## Behaviour
 
@@ -35,3 +38,7 @@ Names and calling conventions are in the [migration guide](../guides/migration-2
 | B11 | A key or endpoint with a control character | refused by reqwest | refused before a connection is made |
 | B12 | `Gate` from JSON | any number of targets | at most three |
 | B13 | `Debug` of the types | derived | not carried, but for `DaimonConfig`, whose text hides its key. JSON is the text form |
+| B14 | `rx`, `ry`, `rz`, `phase`, `from_zyz` of an angle that is not finite | a matrix of NaNs | `KANA_ERR_INVALID_PARAMETER` (2.0.1) |
+| B15 | `Display` of a circuit: a control character in a gate's name | written as it is | `?`, as in the text of an error (2.0.1) |
+| B16 | `Display` of a circuit past 2^28 characters | written until memory ends | `KANA_ERR_OUT_OF_MEMORY`, at once (2.0.1) |
+| B17 | Qubits of an algorithm's circuit or a builder's | no bound | at most 2^20 |

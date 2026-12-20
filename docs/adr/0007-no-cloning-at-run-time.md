@@ -12,7 +12,8 @@ record can be copied, and no diagnostic can be had.
 
 A handle, `KanaQubit`, holds its wire, its builder and a ticket. The builder knows the one ticket that is good for each wire. A gate
 checks the handles it is given, uses them up, and writes fresh ones in their place. A copy made before a gate has an old ticket, and the
-next gate it is given to refuses it. `kana_builder_build` takes every handle back, so none was lost and none is there twice.
+next gate it is given to refuses it. A builder never gives a ticket out twice, so neither is a handle of one circuit good in its next
+(2.0.1; in 2.0.0 it was). `kana_builder_build` takes every handle back, so none was lost and none is there twice.
 
 ## Consequences
 

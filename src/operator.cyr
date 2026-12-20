@@ -150,26 +150,40 @@ fn kana_operator_phase_t(out: *KanaOperator, err: *KanaError = 0): i64 {
     return _kana_operator_2x2(out, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, s, s, err);
 }
 
+# KANA_ERR_NONE when `angle` is finite. Any other would make a matrix of NaNs.
+fn _kana_check_angle(angle: f64, err: *KanaError): i64 {
+    if (f64_is_finite(angle) == 1) { return KANA_ERR_NONE; }
+    return _kana_invalid(err, "angle {} is not finite", angle);
+}
+
 # The rotation around X by theta, e^(−iθX/2).
 fn kana_operator_rx(out: *KanaOperator, theta: f64, err: *KanaError = 0): i64 {
+    var e = _kana_check_angle(theta, err);
+    if (e != KANA_ERR_NONE) { return e; }
     var s, c = _kana_sin_cos(theta / 2.0);
     return _kana_operator_2x2(out, c, 0.0, 0.0, -s, 0.0, -s, c, 0.0, err);
 }
 
 # The rotation around Y by theta, e^(−iθY/2).
 fn kana_operator_ry(out: *KanaOperator, theta: f64, err: *KanaError = 0): i64 {
+    var e = _kana_check_angle(theta, err);
+    if (e != KANA_ERR_NONE) { return e; }
     var s, c = _kana_sin_cos(theta / 2.0);
     return _kana_operator_2x2(out, c, 0.0, -s, 0.0, s, 0.0, c, 0.0, err);
 }
 
 # The rotation around Z by theta, e^(−iθZ/2).
 fn kana_operator_rz(out: *KanaOperator, theta: f64, err: *KanaError = 0): i64 {
+    var e = _kana_check_angle(theta, err);
+    if (e != KANA_ERR_NONE) { return e; }
     var s, c = _kana_sin_cos(theta / 2.0);
     return _kana_operator_2x2(out, c, -s, 0.0, 0.0, 0.0, 0.0, c, s, err);
 }
 
 # The phase gate by phi: |1⟩ → e^(iφ)|1⟩.
 fn kana_operator_phase(out: *KanaOperator, phi: f64, err: *KanaError = 0): i64 {
+    var e = _kana_check_angle(phi, err);
+    if (e != KANA_ERR_NONE) { return e; }
     var s, c = _kana_sin_cos(phi);
     return _kana_operator_2x2(out, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, c, s, err);
 }
@@ -407,16 +421,29 @@ fn kana_operator_is_tensor_product_form(op: *KanaOperator): i64 {
         blocks[k] = m[2 * (row * 4 + col) + (k & 1)];
         k = k + 1;
     }
-    var ref = 0;                                 # the first entry that is not 0, whose block the others are held to
-    while (ref < 16 && _kana_is_small(&blocks + 16 * ref) == 1) { ref = ref + 1; }
-    if (ref == 16) { return 1; }
+    # The largest entry, whose block the others are held to: a quotient by a small one would be mostly rounding.
+    var ref = 0;
+    var size: f64 = 0.0;
+    k = 0;
+    while (k < 16) {
+        var here: f64 = _kana_chance(&blocks + 16 * k);
+        if (here > size) {
+            size = here;
+            ref = k;
+        }
+        k = k + 1;
+    }
+    if (_kana_is_small(&blocks + 16 * ref, 1) == 1) { return 1; }
     var base = 8 * (ref / 4);
     var at = 2 * (ref & 3);
     var rr: f64 = blocks[base + at];
     var ri: f64 = blocks[base + at + 1];
-    var size: f64 = rr * rr + ri * ri;
-    var b = base + 8;
+    var b = 0;
     while (b < 32) {
+        if (b == base || _kana_is_small(&blocks + 8 * b, 4) == 1) {
+            b = b + 8;
+            continue;
+        }
         var br: f64 = blocks[b + at];
         var bi: f64 = blocks[b + at + 1];
         var qr: f64 = (br * rr + bi * ri) / size;
@@ -428,7 +455,7 @@ fn kana_operator_is_tensor_product_form(op: *KanaOperator): i64 {
             var d: f64[2];
             d[0] = blocks[b + k] - (qr * xr - qi * xi);
             d[1] = blocks[b + k + 1] - (qr * xi + qi * xr);
-            if (_kana_is_small(&d) == 0) { return 0; }
+            if (_kana_is_small(&d, 1) == 0) { return 0; }
             k = k + 2;
         }
         b = b + 8;
@@ -436,10 +463,15 @@ fn kana_operator_is_tensor_product_form(op: *KanaOperator): i64 {
     return 1;
 }
 
-# 1 when neither part of the complex number at `p` is past the tolerance.
+# 1 when no part of the `count` complex numbers at `p` is past the tolerance.
 #must_use
-fn _kana_is_small(p: *f64): i64 {
-    return f64_abs(p[0]) <= _KANA_SAME_TOLERANCE && f64_abs(p[1]) <= _KANA_SAME_TOLERANCE;
+fn _kana_is_small(p: *f64, count): i64 {
+    var k = 0;
+    while (k < 2 * count) {
+        if ((f64_abs(p[k]) <= _KANA_SAME_TOLERANCE) == 0) { return 0; }
+        k = k + 1;
+    }
+    return 1;
 }
 
 # Measures one qubit of `s` in the basis that the one-qubit unitary `gate` takes to |0⟩ and |1⟩, with the random
@@ -516,6 +548,12 @@ fn kana_operator_from_zyz(out: *KanaOperator, global_phase: f64, beta: f64, gamm
     var s, c = _kana_sin_cos(gamma / 2.0);
     var sigma: f64 = (beta + delta) / 2.0;
     var tau: f64 = (beta - delta) / 2.0;
+    var e = _kana_check_angle(gamma, err);
+    if (e == KANA_ERR_NONE) { e = _kana_check_angle(global_phase - sigma, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_check_angle(global_phase - tau, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_check_angle(global_phase + tau, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_check_angle(global_phase + sigma, err); }
+    if (e != KANA_ERR_NONE) { return e; }
     var s0, c0 = _kana_sin_cos(global_phase - sigma);
     var s1, c1 = _kana_sin_cos(global_phase - tau);
     var s2, c2 = _kana_sin_cos(global_phase + tau);

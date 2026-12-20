@@ -117,6 +117,23 @@ fn _kana_buf_clone(dst: *KanaBuf, src: *KanaBuf, esize): i64 {
     return KANA_ERR_NONE;
 }
 
+# Writes `?` over each byte of a control character that `b` has from byte `from` on, so that a text which a stranger may
+# have written cannot end a line or speak to a terminal. They are the bytes below 32, 127, and U+0080 to U+009F.
+fn _kana_buf_plain(b: *KanaBuf, from): i64 {
+    var k = from;
+    while (k < b.len) {
+        var p = b.ptr + k;
+        var c = load8(p);
+        if (c < 32 || c == 127) { store8(p, 63); }
+        if (c == 0xC2 && k + 1 < b.len && load8(p + 1) >= 0x80 && load8(p + 1) < 0xA0) {
+            store8(p, 63);
+            store8(p + 1, 63);
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
 # Appends x as Rust's `{}` writes an f64: positional, never an exponent.
 #must_use
 fn _kana_buf_display(b: *KanaBuf, x: f64): i64 {

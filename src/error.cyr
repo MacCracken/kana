@@ -316,6 +316,7 @@ fn _kana_fail(err: *KanaError, code, text: cstring, words, n): i64 {
         kana_error_set(err, code, 0, 0);
         var m: *KanaBuf = _kana_error_msg(err);
         if (_kana_buf_format(m, text, words, n) != KANA_ERR_NONE) { m.len = 0; }
+        _kana_buf_plain(m, 0);                           # the name of a gate may bring a line break
     }
     return code;
 }

@@ -490,6 +490,33 @@ fn starved() {
     return 0;
 }
 
+# A state that nothing was put in: it can be copied, and has no outcome.
+fn empty() {
+    test_group("a state with no amplitude");
+    var none: KanaStateVector;
+    var s: KanaStateVector;
+    var b: KanaBuf;
+    var found: i64[1];
+    var r: f64[1];
+    r[0] = 0.5;
+    kana_state_init(&none);
+    kana_state_init(&s);
+    kana_buf_init(&b);
+    ok(kana_state_plus(&s), "|+⟩");
+    ok(kana_state_clone(&s, &none), "made a copy of it");
+    assert(s.amps.len == 0 && s.num_qubits == 0, "has none either");
+    refused(kana_state_sample(&b, &none, &r, 1), KANA_ERR_DIVISION_BY_ZERO, "it cannot be sampled");
+    refused(kana_state_measure(&found, &s, &none, 0.5), KANA_ERR_DIVISION_BY_ZERO, "nor measured");
+    ok(kana_state_plus(&s), "|+⟩");
+    refused(kana_state_tensor_product(&s, &none, &s), KANA_ERR_INVALID_PARAMETER, "nor multiplied");
+    refused(kana_state_tensor_product(&s, &s, &none), KANA_ERR_INVALID_PARAMETER, "... from the right");
+    assert_eq(s.amps.len, 2, "and |+⟩ is as it was");
+    kana_state_drop(&s);
+    kana_state_drop(&none);
+    kana_buf_drop(&b);
+    return 0;
+}
+
 # Runs the suite.
 fn main(): i64 {
     var live = begin();
@@ -503,6 +530,7 @@ fn main(): i64 {
     bloch();
     bases();
     starved();
+    empty();
     return finish(live);
 }
 

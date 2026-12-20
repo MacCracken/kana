@@ -206,6 +206,10 @@ fn _kana_entropy(out: *f64, m: *f64, n, err: *KanaError): i64 {
 # KANA_ERR_NONE when subsystems of dimensions `dim_a` and `dim_b` make up a system of dimension `dim`.
 fn _kana_check_parts(dim_a, dim_b, dim, err: *KanaError): i64 {
     if (dim_a < 0 || dim_b < 0) { return _kana_incompatible_subsystems(err); }
+    # Each by itself too: 0 × n is 0 whatever n is, and has a part of n × n all the same.
+    if (dim_a > _KANA_DIM_MAX || dim_b > _KANA_DIM_MAX) {
+        return _kana_invalid(err, "dimension {i} × {i} overflows", dim_a, dim_b);
+    }
     var e = _kana_check_product(dim_a, dim_b, err);
     if (e != KANA_ERR_NONE) { return e; }
     if (dim_a * dim_b != dim) { return _kana_incompatible_subsystems(err); }
@@ -630,7 +634,7 @@ fn kana_channel_new(out: *KanaNoiseChannel, dim, kraus, count, err: *KanaError =
     if (dim <= 0) { return _kana_invalid(err, "noise channel dimension must be > 0"); }
     if (dim > _KANA_DIM_MAX) { return _kana_invalid(err, "dimension {i} × {i} overflows", dim, dim); }
     if (count < 0) { return _kana_invalid(err, "a count must not be negative, got {i}", count); }
-    if (count > _KANA_BUF_MAX / (_KANA_C * dim * dim)) { return _kana_no_memory(err); }
+    if (count > 0 && dim * dim > _KANA_BUF_MAX / _KANA_C / count) { return _kana_no_memory(err); }
     var i = 0;
     while (i < dim) {
         var j = 0;
@@ -890,6 +894,7 @@ fn kana_channel_from_json(out: *KanaNoiseChannel, p, n, err: *KanaError = 0): i6
     var count = 0;
     var short = -1;                              # the length of the first operator that is not dim² long
     var dim = _kana_json_int(&r, _kana_json_field(&r, v, 1, "dim"), 0, _KANA_USIZE_MAX);
+    if (r.code == KANA_ERR_NONE) { r.name = "kraus_ops"; }          # what an error below is in
     while (count < bayan_json_v_arr_len(ops) && r.code == KANA_ERR_NONE) {
         var before = m.len;
         _kana_json_f64_array(&r, bayan_json_v_arr_get(ops, count), 2, &m);

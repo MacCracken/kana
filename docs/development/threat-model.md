@@ -13,8 +13,8 @@ Kana is a library: its inputs come from the program that calls it. Only `ai`, a 
 - **Counts, indices and dimensions** are signed, so each is checked for being negative.
 - **Circuits**: targets in range and distinct, the operator's dimension, the reserved name `M`; 1 to 28 qubits to run.
 - **Randomness** comes from the caller and must be in [0, 1). An outcome with no probability is never found.
-- **OpenQASM**: a gate's name is written only in a comment, its control characters as `?`. A JSON document could otherwise end the comment and
-  add statements, which 1.1.1 allowed.
+- **Gates' names**, which a JSON document gives: in OpenQASM only in a comment, and there, in a diagram and in the text of an error, their control
+  characters are `?`. A document could otherwise add statements, or speak to a terminal, which 1.1.1 allowed.
 
 ## Memory
 
@@ -27,6 +27,7 @@ checked (`--bounds`), each ends by counting live blocks, and allocations are mad
 - A state takes 16 · 2^n bytes, 4 GiB at most; `kana_state_memory_bytes` says beforehand.
 - The Jacobi iterations end after 64 sweeps. e^(−iHt) takes one decomposition, or 30 terms and 61 squarings; ‖Ht‖₁ past 2^60 is refused.
 - `evolve_density` takes as many steps as it is told, and a circuit as many gates as it has.
+- A document of 50 bytes can name 10^18 qubits. No such circuit can run, and a diagram past 2^28 characters is refused before it is begun.
 - No recursion, but for bayan's on nested JSON, which it limits.
 
 ## The daimon client
