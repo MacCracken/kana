@@ -4,6 +4,52 @@ All notable changes to kana will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.1.0] — 2026-12-20
+
+**The hisab bridge**: 1.1.1's `bridge`, on hisab 3.5.0, the Cyrius library ([ADR 0008](docs/adr/0008-hisab-bridge.md)). Read twice before
+the release, the second time by a reader who was not told what the first had found: [6 findings](docs/audit/2026-12-20-bridge-audit.md),
+none a crash or a leak, all repaired or recorded.
+
+### Added
+
+- `dist/kana-bridge.cyr`, a bundle of its own: kana's complex numbers, vectors, states, operators and density matrices to hisab's
+  `HComplex`, vectors and `ComplexMatrix`, and back; and the Kronecker product, the exponential, the commutator and the anticommutator of
+  operators, which hisab works out. 14 of `bridge.rs`'s 17 functions, as `kana_bridge_*` ([migration](docs/guides/migration-2.0.md)).
+- hisab as a dependency of the test scope alone, `[deps.hisab]` at the tag `3.5.0`: the core still stands on the stdlib. A program that
+  takes the bridge has hisab from a `[deps.hisab]` of its own.
+- The truth gate holds the four operations: 213 rows more, 2,186 over 28 functions. `matrix_exp`, hisab's `cmat_exp`, uses at most 0.50 of
+  its bound, the most of any function, and 49 % of its rows are within one unit; the other three use 0.03.
+- 8 of 1.1.1's 10 tests of `bridge.rs`, and a suite of what the port adds: hisab's layout and cap, values hisab refused, refused memory, and
+  where hisab's working memory goes. `docs/examples/bridge.cyr`, the sixth example, built and run on three targets as a program takes the
+  bundles. `tests/bridge.bcyr`, the bridge's benches beside kana's own tensor product and e^(−iHt).
+
+### Not yet
+
+- `is_unitary`, `is_hermitian` and `eigenvalues_hermitian` wait for hisab to have them ([roadmap](docs/development/roadmap.md), V2.1), with
+  their two tests.
+
+### Changed
+
+- What differs from 1.1.1: [ADR 0006](docs/adr/0006-port-api-divergences.md) A12, A13 and B18 to B21. 1.1.1's `matrix_exp`, through
+  hisab 1.4.0, stopped its series at ‖A‖_F ≤ 5.37, where e^5.37 is short by 2.6e-7 of itself; hisab 3.5.0 halves to 1. And a Frobenius
+  norm past 2^52, where the rounding of an entry leaves no digit of e^A, is `KANA_ERR_INVALID_PARAMETER`: squared back, e^(−iZt) at
+  t = 1e17 came back with |u₀₀|² = 0.
+- `tests/truth.tcyr` keeps its buffers on the heap: with hisab's globals, which every suite now has, its static data passed the compiler's
+  128 KiB advisory.
+- `scripts/gates.sh` passes the 13 float warnings hisab 3.5.0 gives under cyrius 6.7.24, in its own code that the bridge does not reach,
+  and fails on any other. The results without the bridge are the same to the bit with hisab in front of every suite.
+
+### Performance
+
+- The core is unchanged, and so are its benches: over the 62, taken in turn with 2.0.1 six times each on an idle machine, the median ratio
+  is 1.000. The bench programs now have hisab in front of them, and the shortest, under 150 ns, moved with it by up to 27 % either way:
+  2.0.1's own code with hisab in front moves the same (`state/zero_1q` 72 → 85 ns in both), and two builds of it differ by up to 15 %. A
+  program that does not take the bridge does not have hisab. [The comparison with 1.1.1](docs/benchmarks-rust-v-cyrius.md): 5.8 times the
+  crate's at the median.
+- The bridge costs hisab's arithmetic: a 16 × 16 commutator 235 µs, an exponential 65 µs of 4 × 4, where kana's own e^(−iHt) takes 7.3, and
+  2.86 ms of 16 × 16; the Kronecker product of two 4 × 4 10.3 µs, against 2.3 for kana's tensor product. A conversion of 16 × 16 is 1.4 µs
+  to hisab and 2.4 back.
+
 ## [2.0.1] — 2026-12-20
 
 P(-1), the audit after the port: [17 findings](docs/audit/2026-12-20-audit.md), all repaired, each with a test that fails on 2.0.0. The results

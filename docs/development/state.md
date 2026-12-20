@@ -4,7 +4,8 @@
 
 ## Version
 
-`VERSION` says **2.0.1**: 2.0.0, the port to Cyrius, after its [audit](../audit/2026-12-20-audit.md). 1.1.1 was the last Rust release.
+`VERSION` says **2.1.0**: the hisab bridge ([ADR 0008](../adr/0008-hisab-bridge.md)), on 2.0.1, the port to Cyrius after its
+[audit](../audit/2026-12-20-audit.md). 1.1.1 was the last Rust release.
 
 ## The port, 2026-12-20
 
@@ -13,14 +14,15 @@
 | Scaffold, the frozen spec, the oracle | done |
 | `error`, `state`, `operator`, `entanglement`, `circuit`, `safe`, `dynamics`, `linalg`, `kernels`, `logging` | done |
 | `parallel`, `ai` | done, a bundle each |
-| `bridge` (hisab) | held until after the port, by the maintainer's word |
-| Tests: 291 Rust tests | 280 ported, 10 held with the bridge, 1 with no counterpart |
+| `bridge` (hisab) | 14 of 17 functions, a bundle of its own, on hisab 3.5.0 (2.1.0). `is_unitary`, `is_hermitian` and `eigenvalues_hermitian` wait for hisab |
+| Tests: 291 Rust tests | 288 ported, 2 held for hisab, 1 with no counterpart |
 | Benches: 62 criterion benches | 62 twins ([figures](../benchmarks-rust-v-cyrius.md)) |
-| Examples: 5 | 5, held to closed forms |
+| Examples: 5 | 5, held to closed forms, and a sixth of the bridge |
+| The truth gate | 28 functions, 2,186 rows; the worst is the bridge's `matrix_exp`, at 0.50 of its bound |
 
 ## Checks
 
-`bash scripts/gates.sh`: 15 suites on x86_64 ELF, the same with `--bounds` and with logging compiled in, aarch64 under qemu and x86_64 PE
+`bash scripts/gates.sh`: 16 suites on x86_64 ELF, the same with `--bounds` and with logging compiled in, aarch64 under qemu and x86_64 PE
 under wine; the same digest of every numeric result on all five; 40,000 damaged documents; the bundle and the examples on three targets;
 format, lint, documentation, coverage, the lock. aarch64 and Windows were emulated: neither has been run on hardware.
 
@@ -34,6 +36,17 @@ format, lint, documentation, coverage, the lock. aarch64 and Windows were emulat
 - **The decisions marked †** in [ADR 0004](../adr/0004-cyrius-port-rust-spec-accuracy-reference.md) are the family's defaults, and nobody has
   been asked.
 - `rust-old/` stays until the maintainer deletes it. No tool reads it.
+- **hisab 3.5.0 under cyrius 6.7.24** gives 13 float warnings, in `linalg_ext` and `diffgeo`, which the bridge does not reach. The gate passes
+  warnings from `lib/hisab.cyr` and no other, until the pin moves to hisab's next release, whose tree in work has rewritten those lines.
+- **Static data**: hisab's globals bring every suite to some 128 KB, 2.7 KB under the compiler's 128 KiB advisory, which the gate fails on.
+  Almost all of it is stdlib and hisab globals that no suite reaches.
+- **`cyrius distlib --all` exits 1**, as it did before the bridge: it compiles each profile bundle without the base bundle that it stands
+  on, and so finds `KanaError` and the rest undefined in `kana-parallel`, `kana-ai` and now `kana-bridge`. The bundles are written and
+  `distlib --check` passes. Filed for the cyrius agent on 2026-12-20, in the cyrius checkout on anshan:
+  `docs/development/issues/2026-12-20-distlib-checks-a-profile-without-its-base-bundle-from-kana.md`.
+- **The bench programs have hisab in front of them**, as every test-scope compile has: the shortest benches, under 150 ns, moved by up to
+  27 % with it against 2.0.1, as 2.0.1's own code does with hisab in front. The median over the 62 is 1.000. Read their history across
+  2.1.0 with that in mind.
 
 ## Consumers
 

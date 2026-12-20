@@ -28,3 +28,4 @@ Decisions about kana — what we chose, the context, and the consequences we acc
 | 0005 | [One gate: the exact value](0005-truth-gate.md) | Accepted |
 | 0006 | [Where the port differs from 1.1.1](0006-port-api-divergences.md) | Accepted |
 | 0007 | [No-cloning at run time](0007-no-cloning-at-run-time.md) | Accepted |
+| 0008 | [The hisab bridge](0008-hisab-bridge.md) | Accepted |

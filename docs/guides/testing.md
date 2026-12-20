@@ -23,9 +23,12 @@ Read the summary lines and not the exit status alone: wine can lose a program's 
 | `tests/foundation.tcyr`, `logging.tcyr` | memory, the errors' text, events and spans |
 | `tests/parallel.tcyr` | several threads give one thread's bits |
 | `tests/ai.tcyr` | the request on the wire, against a daimon on the loopback |
+| `tests/bridge.tcyr` | hisab's types there and back to the bit, hisab's layout and cap, and where hisab's memory goes |
 | `tests/integration.tcyr` | the modules together |
 
 Most suites end by asserting that no block is left over and none was overrun, and make allocations fail one by one.
+
+hisab, the bridge's, is a dependency of the test scope: `cyrius deps` vendors it to `lib/hisab.cyr`, and every suite has it in front.
 
 ## Writing one
 

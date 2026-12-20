@@ -1,0 +1,125 @@
+# bridge.bcyr — the bridge's calls, and beside the two that kana also does by itself, kana's own: the Kronecker
+# product against kana_operator_tensor_product, and hisab's exponential against kana's e^(−iHt). 1.1.1 had no bench of
+# bridge.rs.
+#
+# Each result goes to a record that is used again, as in kana.bcyr. The least of the windows is the figure to read.
+
+include "tests/library.cyr"
+include "src/bridge.cyr"
+
+const WINDOWS = 15;
+
+var a4: i64[5];                      # KanaOperators: 4 × 4 and 16 × 16 of pseudo-random entries, and an output
+var b4: i64[5];
+var a16: i64[5];
+var b16: i64[5];
+var gen4: i64[5];                    # −iHt of a Hermitian 4 × 4 H, t = 0.1
+var out: i64[5];
+var ham4: i64[9];                    # that H as a KanaHamiltonian
+var m16 = 0;                         # a16 as hisab's ComplexMatrix
+var hs: i64[1];
+var sink = 0;
+
+# Makes `op` an n × n operator of pseudo-random entries; Hermitian ones when `hermitian` is 1.
+fn fill(op: *KanaOperator, n, hermitian): i64 {
+    var m: *f64 = floats(2 * n * n);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            m[2 * (i * n + j)] = random();
+            m[2 * (i * n + j) + 1] = random();
+            if (hermitian == 1 && j < i) {
+                m[2 * (i * n + j)] = m[2 * (j * n + i)];
+                m[2 * (i * n + j) + 1] = -m[2 * (j * n + i) + 1];
+            }
+            if (hermitian == 1 && j == i) { m[2 * (i * n + j) + 1] = 0.0; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    kana_operator_init(op);
+    return kana_operator_new(op, n, m, n * n);
+}
+
+# Makes the records the benches use.
+fn setup(): i64 {
+    random_seed(5);
+    fill(&a4, 4, 0);
+    fill(&b4, 4, 0);
+    fill(&a16, 16, 0);
+    fill(&b16, 16, 0);
+    kana_operator_init(&out);
+    var h: KanaOperator;
+    fill(&h, 4, 1);
+    kana_hamiltonian_init(&ham4);
+    kana_hamiltonian_new(&ham4, &h);
+    var g: *f64 = floats(32);
+    var e: *f64 = kana_operator_elements(&h);
+    var k = 0;
+    while (k < 16) {                             # −i H t
+        g[2 * k] = 0.1 * e[2 * k + 1];
+        g[2 * k + 1] = -0.1 * e[2 * k];
+        k = k + 1;
+    }
+    kana_operator_init(&gen4);
+    kana_operator_new(&gen4, 4, g, 16);
+    kana_operator_drop(&h);
+    var m: i64[1];
+    kana_bridge_operator_to_matrix(&m, &a16);
+    m16 = m[0];
+    return 0;
+}
+
+# One call of bench `which`. The conversions to hisab allocate on its global heap, as a caller with no scope has it.
+fn call(which): i64 {
+    if (which == 0) { return 0; }
+    if (which == 1) { return kana_bridge_operator_to_matrix(&hs, &a16); }
+    if (which == 2) { return kana_bridge_operator_from_matrix(&out, m16); }
+    if (which == 3) { return kana_bridge_kronecker(&out, &a4, &b4); }
+    if (which == 4) { return kana_operator_tensor_product(&out, &a4, &b4); }
+    if (which == 5) { return kana_bridge_matrix_exp(&out, &gen4); }
+    if (which == 6) { return kana_hamiltonian_evolution_operator(&out, &ham4, 0.1); }
+    if (which == 7) { return kana_bridge_matrix_exp(&out, &a16); }
+    if (which == 8) { return kana_bridge_commutator(&out, &a16, &b16); }
+    return kana_bridge_anticommutator(&out, &a16, &b16);
+}
+
+# Times WINDOWS windows of `calls` calls of bench `which`.
+fn measure(name, which, calls): i64 {
+    var b = bench_new(name);
+    var w = 0;
+    while (w < WINDOWS) {
+        var i = 0;
+        bench_batch_start(b);
+        while (i < calls) {
+            sink = sink + call(which);
+            i = i + 1;
+        }
+        bench_batch_stop(b, calls);
+        w = w + 1;
+    }
+    bench_report(b);
+    return 0;
+}
+
+# Runs the benches.
+fn main(): i64 {
+    alloc_init();
+    setup();
+    measure("bridge/floor", 0, 4096);
+    measure("bridge/operator_to_matrix_16x16", 1, 1024);
+    measure("bridge/operator_from_matrix_16x16", 2, 1024);
+    measure("bridge/kronecker_4x4_4x4", 3, 1024);
+    measure("bridge/kana_tensor_product_4x4_4x4", 4, 1024);
+    measure("bridge/matrix_exp_4x4", 5, 256);
+    measure("bridge/kana_evolution_operator_4x4", 6, 256);
+    measure("bridge/matrix_exp_16x16", 7, 16);
+    measure("bridge/commutator_16x16", 8, 64);
+    measure("bridge/anticommutator_16x16", 9, 64);
+    if (sink == 1) { println("sink"); }
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

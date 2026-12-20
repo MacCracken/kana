@@ -13,7 +13,11 @@ from pathlib import Path
 NOT_PORTED = {
     "src/lib.rs public_types_are_send_sync": "Cyrius has no Send or Sync: what may be shared is in docs/architecture/overview.md",
 }
-HELD = "src/bridge.rs "                                  # the hisab bridge comes after the port (port plan)
+# What waits for hisab to have the function the test calls (the roadmap's V2.1).
+HELD = {
+    "src/bridge.rs test_is_unitary_hadamard": "hisab has no is_unitary yet",
+    "src/bridge.rs test_eigenvalues_pure_state": "hisab has no eigen_hermitian yet",
+}
 
 
 def main(root):
@@ -27,10 +31,11 @@ def main(root):
                 if key not in want:
                     problems.append(f"{path.name}:{n}: 1.1.1 has no test {key}")
                 have.add(key)
-    held = {k for k in want if k.startswith(HELD)}
+    held = set(HELD) & want
+    problems += [f"{k} is held and ported" for k in sorted(set(HELD) & have)]
     missing = want - have - held - set(NOT_PORTED)
     problems += [f"not ported: {k}" for k in sorted(missing)]
-    print("\n".join(problems + [f"test ledger: {len(want)} Rust tests: {len(want & have)} ported, {len(held)} held with the hisab bridge, "
+    print("\n".join(problems + [f"test ledger: {len(want)} Rust tests: {len(want & have)} ported, {len(held)} held for hisab, "
                                 f"{len(NOT_PORTED)} with no counterpart; {len(problems)} problems"]))
     return 1 if problems else 0
 

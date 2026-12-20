@@ -18,10 +18,10 @@
 
 joshua (simulation layer), kiran (game engine, via joshua)
 
-**Foundation**: the Cyrius stdlib alone. hisab joins with its bridge, which is held until after the port
+**Foundation**: the Cyrius stdlib alone. hisab is the `bridge` bundle's, a test-scope dependency of kana's own tree ([ADR 0008](docs/adr/0008-hisab-bridge.md))
 
 **Modules**: constants, mathx, owned, error, logging, json, linalg, kernels, state, operator, entanglement, dynamics, circuit, safe; and, a
-bundle each, parallel, ai
+bundle each, parallel, ai, bridge
 
 ## Development Process
 

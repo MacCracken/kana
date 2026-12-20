@@ -18,7 +18,7 @@ port process."
 
 | # | Question | Decision |
 |---|---|---|
-| D1 | Scope | Every module but `bridge`, the conversions to hisab's types, which is held |
+| D1 | Scope | Every module but `bridge`, the conversions to hisab's types, which is held. It came in 2.1.0: [0008](0008-hisab-bridge.md) |
 | D2 † | Names | `kana_*`, `Kana*`, `_kana_*` for what is private, `KANA_*`; a method is `kana_<type>_<method>` |
 | D3 † | Precision | f64 only, as 1.1.1 |
 | D4 | Features | One core bundle: dead-code elimination drops what is not called. `-D KANA_LOGGING` and `-D KANA_PARALLEL` are 1.1.1's `logging` and the circuits' use of threads; `parallel` and `ai` are bundles of their own, because they need more of the stdlib |

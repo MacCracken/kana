@@ -55,19 +55,26 @@ def builder():
             "q2: ───────X──\nP(000) = 0.5000\nP(111) = 0.5000\n")
 
 
+def bridge():
+    out = "[X, Y] at (0, 0): (0.0000, 2.0000)\n[X, Y] at (1, 1): (0.0000, -2.0000)\n{X, Z} at (0, 1): (0.0000, 0.0000)\n"
+    for k in range(1, 5):
+        out += f"theta = {f(k / 2, 1)}: P(1) = {f(math.sin(k / 4) ** 2)}\n"           # Ry(θ)|0⟩ = cos(θ/2)|0⟩ + sin(θ/2)|1⟩
+    return out + "H ⊗ H on |00>: P(00) = 0.2500, P(11) = 0.2500\nhisab's X on |0>, back in kana: P(1) = 1.0000\n"
+
+
 def main(argv):
     if len(argv) != 3 or argv[1] not in ("--write", "--check"):
         print(__doc__, file=sys.stderr)
         return 2
     bad = 0
-    for make in (bell, algorithms, noise, evolution, builder):
+    for make in (bell, algorithms, noise, evolution, builder, bridge):
         path = Path(argv[2], "docs/examples", make.__name__ + ".expected")
         if argv[1] == "--write":
             path.write_text(make())
         elif not path.is_file() or path.read_text() != make():
             print(f"not current: {path}")
             bad += 1
-    print(f"examples {argv[1]}: 5 outputs, {bad} not current")
+    print(f"examples {argv[1]}: 6 outputs, {bad} not current")
     return 1 if bad else 0
 
 

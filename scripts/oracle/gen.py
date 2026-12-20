@@ -140,8 +140,13 @@ def bloch_angles(ints, xs):
     return [2 * mp.atan2(b.size(), a.size()), phi + 2 * mp.pi() if phi < 0 else phi]
 
 
+def pauli_entries(k):
+    """X, Y or Z: the eight f64s of its entries."""
+    return [float(x) for x in [[0, 0, 1, 0, 1, 0, 0, 0], [0, 0, 0, -1, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0, -1, 0]][k]]
+
+
 def pauli(k):
-    return mp.matrix([[0, 0, 1, 0, 1, 0, 0, 0], [0, 0, 0, -1, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0, -1, 0]][k], 2)
+    return mp.matrix(pauli_entries(k), 2)
 
 
 def turn(k, theta):
@@ -253,6 +258,24 @@ def fourier(ints, xs):
     return mp.flat([out])
 
 
+def kronecker(ints, xs):
+    """A ⊗ B, entry (i n_B + k, j n_B + l) being A_ij B_kl: the bridge's, through hisab."""
+    na, nb = ints
+    return mp.flat(mp.kron(mp.matrix(xs, na), mp.matrix(xs[2 * na * na:], nb)))
+
+
+def matrix_exp(ints, xs):
+    """e^A, the sum of Aᵏ/k!: the bridge's, through hisab."""
+    return mp.flat(mp.exponential(mp.matrix(xs, ints[0])))
+
+
+def bracket(ints, xs):
+    """AB − BA, the commutator, or AB + BA, the anticommutator, for the integer 1: the bridge's, through hisab."""
+    n, anti = ints
+    a, b = mp.matrix(xs, n), mp.matrix(xs[2 * n * n:], n)
+    return mp.flat(mp.add(mp.mul(a, b), mp.mul(b, a), 1 if anti else -1))
+
+
 def circuit(ints, xs):
     """|0…0⟩ after the gates (kind, a, b, c): H, Rx, Ry, Rz, CNOT, a controlled Ry, or Toffoli. Each has one angle."""
     n, gates = ints[0], [ints[k:k + 4] for k in range(1, len(ints), 4)]
@@ -306,6 +329,11 @@ def mixed(r, n, rank, spread=0.0):
         for j in range(i):
             m[2 * (i * n + j)], m[2 * (i * n + j) + 1] = m[2 * (j * n + i)], -m[2 * (j * n + i) + 1]
     return m
+
+
+def general(r, n, size=1.0):
+    """An n × n matrix of pseudo-random complex entries, neither Hermitian nor unitary."""
+    return [size * r.gauss(0, 1) for _ in range(2 * n * n)]
 
 
 def unitary2(r):
@@ -414,6 +442,30 @@ def cases():
             ints += [r.randrange(7), a, b, c]
             xs.append(r.uniform(-4, 4))
         yield "circuit", circuit, ints, xs
+    for k, (na, nb) in enumerate([(1, 1), (1, 4), (2, 2), (2, 3), (3, 2), (2, 4), (4, 2), (1, 8)] * 4):
+        yield "kronecker", kronecker, [na, nb], general(r, na, 10.0 ** r.randint(-3, 3)) + general(r, nb)
+    for n, rows in ((1, 8), (2, 32), (3, 16), (4, 16)):
+        for k in range(rows):
+            if k % 4 == 0:                               # any matrix, of norm 1e-3 to some 3n
+                a = general(r, n, 10 ** r.uniform(-3, 0.5))
+            elif k % 4 == 3:                             # Hermitian: e^A is positive
+                a = hermitian(r, n, 10 ** r.uniform(-2, 0.5))
+            else:                                        # −iHt, the evolution: e^A is unitary, and squared often for t of 100s
+                t = r.uniform(-3, 3) * (100.0 if k % 4 == 2 else 1.0)
+                h = hermitian(r, n)
+                a = [x for i in range(0, len(h), 2) for x in (t * h[i + 1], -t * h[i])]
+            yield "matrix_exp", matrix_exp, [n], a
+    yield "matrix_exp", matrix_exp, [2], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0]
+    for k, t in enumerate([1e3, 1e6, 1e9, 1e12, 3e14] * 2):    # −iHt squared up to 50 times, below the bridge's 2^52
+        h = hermitian(r, 2 + k // 5)
+        yield "matrix_exp", matrix_exp, [2 + k // 5], [x for i in range(0, len(h), 2) for x in (t * h[i + 1], -t * h[i])]
+    for n, rows in ((2, 24), (3, 12), (4, 8), (6, 4)):
+        for k in range(rows):
+            pair = general(r, n) + general(r, n) if k % 2 else hermitian(r, n) + hermitian(r, n)
+            yield "commutator", bracket, [n, 0], pair
+            yield "anticommutator", bracket, [n, 1], pair
+    yield "commutator", bracket, [2, 0], pauli_entries(0) + pauli_entries(1)
+    yield "anticommutator", bracket, [2, 1], pauli_entries(0) + pauli_entries(0)
 
 
 # ── a row ───────────────────────────────────────────────────────────────────────────────────────────────────────────

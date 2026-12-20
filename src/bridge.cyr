@@ -1,0 +1,264 @@
+# bridge.cyr — kana's states, operators and density matrices as hisab's complex numbers and matrices, and back; and the
+# algebra of operators that hisab does: the Kronecker product, the exponential, the commutator and the anticommutator.
+# spec: bridge.rs
+#
+# A bundle of its own, dist/kana-bridge.cyr, for programs that take hisab (its dist/hisab.cyr, through a [deps.hisab]
+# of their own, pinned at 3.5.0 or later). 1.1.1's is_unitary, is_hermitian and eigenvalues_hermitian wait for hisab to
+# have them (the roadmap's V2.1).
+#
+# What a `to` function gives is hisab's: an HComplex, a ComplexMatrix, or a vector of complex numbers, which is hisab's
+# form of one, the 16 bytes of each in a row, as cmat_mul_vec takes it. It is allocated by hisab_alloc, so the caller's
+# hisab_alloc_scope says where its memory is and when it goes; with no scope that is the global heap, never freed. A
+# `from` function copies what it is given, and takes nothing of hisab's. The others give a kana type, and what hisab
+# needs while it works is in a region of kana's, freed before they return; when the caller has set a scope, it is used
+# instead, as for any hisab call. A scope is every thread's while it is set, so no other thread may call hisab then.
+#
+# hisab's matrices hold at most _KANA_BRIDGE_ENTRIES complex numbers: an operator of 8 qubits at most.
+
+# The most complex numbers a hisab ComplexMatrix holds: _CMAT_MAX_ELEMS, hisab 3.5.0's, which is private to it.
+# tests/bridge.tcyr holds hisab to it.
+const _KANA_BRIDGE_ENTRIES = 65536;
+
+# 2^52, the largest Frobenius norm whose exponential the bridge works out. Past it an entry's rounding is at least half
+# a unit, which turns e^A's phases by half a radian: no digit of the result is the input's.
+const _KANA_BRIDGE_EXP_NORM = 4503599627370496.0;
+
+# Where a ComplexMatrix keeps its entries, row by row, the real part of each first: the third word of { rows, cols,
+# data }, the layout that complex.cyr's header gives. tests/bridge.tcyr holds hisab to it.
+#must_use
+fn _kana_bridge_cmat_data(m): *f64 {
+    return load64(m + 16);
+}
+
+# ── complex numbers and vectors of them ─────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` the HComplex z.re + i z.im.
+fn kana_bridge_to_complex(out: *i64, z: *KanaComplex, err: *KanaError = 0): i64 {
+    var p: *f64 = z;
+    var c = cx_new(load64(p), load64(p + 1));
+    if (c == 0) { return _kana_no_memory(err); }
+    out[0] = c;
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` the HComplex `c`, which must not be 0, the value hisab gives for one it could not allocate.
+fn kana_bridge_from_complex(out: *KanaComplex, c, err: *KanaError = 0): i64 {
+    if (c == 0) { return _kana_invalid(err, "no hisab Complex: 0 is what hisab gives for one it refused"); }
+    var p: *f64 = out;
+    store64(p, HComplex_re(c));
+    store64(p + 1, HComplex_im(c));
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` a hisab vector of the `n` KanaComplexes at `z`. One of none is the address 0.
+fn kana_bridge_to_complex_vec(out: *i64, z, n, err: *KanaError = 0): i64 {
+    if (n < 0) { return _kana_invalid(err, "a vector of {i} complex numbers", n); }
+    if (n > _KANA_BUF_MAX / _KANA_C) { return _kana_invalid(err, "a vector of {i} complex numbers is too long", n); }
+    if (n == 0) {
+        out[0] = 0;
+        return KANA_ERR_NONE;
+    }
+    var v = hisab_alloc(_KANA_C * n);
+    if (v == 0) { return _kana_no_memory(err); }
+    memcpy(v, z, _KANA_C * n);
+    out[0] = v;
+    return KANA_ERR_NONE;
+}
+
+# Makes `out`, a KanaBuf of KanaComplexes, the `n` complex numbers of the hisab vector `v`.
+fn kana_bridge_from_complex_vec(out: *KanaBuf, v, n, err: *KanaError = 0): i64 {
+    var e = _kana_bridge_check_vec(v, n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.owner);
+    if (_kana_buf_append(&next, v, n, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return _kana_buf_move(out, &next);
+}
+
+# KANA_ERR_NONE when `v` can be a hisab vector of `n` complex numbers.
+fn _kana_bridge_check_vec(v, n, err: *KanaError): i64 {
+    if (n < 0) { return _kana_invalid(err, "a vector of {i} complex numbers", n); }
+    if (n > 0 && v == 0) { return _kana_invalid(err, "no hisab vector: 0 is what hisab gives for one it refused"); }
+    return KANA_ERR_NONE;
+}
+
+# ── states ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` a hisab vector of the state's amplitudes.
+fn kana_bridge_state_to_complex(out: *i64, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    return kana_bridge_to_complex_vec(out, s.amps.ptr, s.amps.len, err);
+}
+
+# Makes `out` the state with the `n` amplitudes of the hisab vector `v`, as kana_state_new does.
+fn kana_bridge_state_from_complex(out: *KanaStateVector, v, n, err: *KanaError = 0): i64 {
+    var e = _kana_bridge_check_vec(v, n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    return kana_state_new(out, v, n, err);
+}
+
+# ── operators and density matrices ──────────────────────────────────────────────────────────────────────────────────
+
+# KANA_ERR_NONE when a hisab matrix can be `dim` × `dim`. `lead` begins the message, as 1.1.1's does for what failed.
+fn _kana_bridge_fits(lead: cstring, dim, err: *KanaError): i64 {
+    if (dim <= 0) { return _kana_invalid(err, "{s}: hisab has no matrix of dimension {i}", lead, dim); }
+    if (dim > _KANA_BRIDGE_ENTRIES / dim) {
+        var text = "{s}: {i} × {i} is more than hisab's {i} entries";
+        return _kana_invalid(err, text, lead, dim, dim, _KANA_BRIDGE_ENTRIES);
+    }
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` a ComplexMatrix of the dim² KanaComplexes at `elements`, row by row. `lead` is as _kana_bridge_fits's.
+fn _kana_bridge_to_matrix(out: *i64, lead: cstring, dim, elements, err: *KanaError): i64 {
+    var e = _kana_bridge_fits(lead, dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var m = cmat_new(dim, dim);
+    if (m == 0) { return _kana_no_memory(err); }
+    memcpy(_kana_bridge_cmat_data(m), elements, _KANA_C * dim * dim);
+    out[0] = m;
+    return KANA_ERR_NONE;
+}
+
+# KANA_ERR_NONE when the ComplexMatrix `m` is there and square.
+fn _kana_bridge_square(m, err: *KanaError): i64 {
+    if (m == 0) { return _kana_invalid(err, "no hisab ComplexMatrix: 0 is what hisab gives for one it refused"); }
+    if (cmat_rows(m) != cmat_cols(m)) { return _kana_dimension_mismatch(err, cmat_rows(m), cmat_cols(m)); }
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` a ComplexMatrix of the operator.
+fn kana_bridge_operator_to_matrix(out: *i64, op: *KanaOperator, err: *KanaError = 0): i64 {
+    var lead = "failed to convert operator to ComplexMatrix";
+    return _kana_bridge_to_matrix(out, lead, op.dim, op.elements.ptr, err);
+}
+
+# Makes `out` the operator of the ComplexMatrix `m`, which must be square, its entries finite.
+fn kana_bridge_operator_from_matrix(out: *KanaOperator, m, err: *KanaError = 0): i64 {
+    var e = _kana_bridge_square(m, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var dim = cmat_rows(m);
+    return kana_operator_new(out, dim, _kana_bridge_cmat_data(m), dim * dim, err);
+}
+
+# Makes `out` a ComplexMatrix of the density matrix.
+fn kana_bridge_density_to_matrix(out: *i64, rho: *KanaDensityMatrix, err: *KanaError = 0): i64 {
+    return _kana_bridge_to_matrix(out, "failed to convert density matrix", rho.dim, rho.elements.ptr, err);
+}
+
+# Makes `out` the density matrix of the ComplexMatrix `m`, which must be square, its entries finite.
+# kana_density_validate says whether it is one of a state.
+fn kana_bridge_density_from_matrix(out: *KanaDensityMatrix, m, err: *KanaError = 0): i64 {
+    var e = _kana_bridge_square(m, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var dim = cmat_rows(m);
+    return kana_density_new(out, dim, _kana_bridge_cmat_data(m), dim * dim, err);
+}
+
+# ── the algebra that hisab does ─────────────────────────────────────────────────────────────────────────────────────
+# Each makes `out`, which may be an operand, the operator that hisab works out. The working memory is in `mem`, or in
+# the caller's scope when there is one.
+
+# Opens `mem`, and makes it hisab's scope unless the caller has set one. Returns 1 when it did.
+fn _kana_bridge_enter(mem: *KanaRegion): i64 {
+    _kana_region_init(mem);
+    if (hisab_alloc_scope_current() != 0) { return 0; }
+    hisab_alloc_scope(mem);
+    return 1;
+}
+
+# Puts back what _kana_bridge_enter changed, and frees `mem`.
+fn _kana_bridge_leave(mem: *KanaRegion, own): i64 {
+    if (own == 1) { hisab_alloc_scope(0); }
+    return _kana_region_drop(mem);
+}
+
+# Makes `ms` the ComplexMatrices of `a` and `b`, in that order.
+fn _kana_bridge_pair(ms: *i64, a: *KanaOperator, b: *KanaOperator, err: *KanaError): i64 {
+    var x: i64[1];
+    var y: i64[1];
+    var e = kana_bridge_operator_to_matrix(&x, a, err);
+    if (e == KANA_ERR_NONE) { e = kana_bridge_operator_to_matrix(&y, b, err); }
+    if (e != KANA_ERR_NONE) { return e; }
+    ms[0] = x[0];
+    ms[1] = y[0];
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` the operator of `m`, what hisab gave; 0 is a refused allocation, the dimensions having been checked.
+fn _kana_bridge_give(out: *KanaOperator, m, err: *KanaError): i64 {
+    if (m == 0) { return _kana_no_memory(err); }
+    return kana_bridge_operator_from_matrix(out, m, err);
+}
+
+# Makes `out` the Kronecker product a ⊗ b, by hisab's cmat_kronecker.
+fn kana_bridge_kronecker(out: *KanaOperator, a: *KanaOperator, b: *KanaOperator, err: *KanaError = 0): i64 {
+    var e = _kana_check_product(a.dim, b.dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    e = _kana_bridge_fits("kronecker failed", a.dim * b.dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var mem: KanaRegion;
+    var own = _kana_bridge_enter(&mem);
+    var ms: i64[2];
+    e = _kana_bridge_pair(&ms, a, b, err);
+    if (e == KANA_ERR_NONE) { e = _kana_bridge_give(out, cmat_kronecker(ms[0], ms[1]), err); }
+    _kana_bridge_leave(&mem, own);
+    return e;
+}
+
+# Makes `out` e^op, by hisab's cmat_exp: a Taylor series of 20 terms after op is halved until its Frobenius norm is at
+# most 1, then squared as many times. For time evolution, op is −iHt. A Frobenius norm past _KANA_BRIDGE_EXP_NORM is
+# KANA_ERR_INVALID_PARAMETER, and so is an exponential past the f64s, as an operator with an entry that is not
+# finite.
+fn kana_bridge_matrix_exp(out: *KanaOperator, op: *KanaOperator, err: *KanaError = 0): i64 {
+    var e = _kana_bridge_fits("failed to convert operator to ComplexMatrix", op.dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var norm: f64 = f64_sqrt(_kana_sum_squares(op.elements.ptr, 2 * op.dim * op.dim));
+    if (norm > _KANA_BRIDGE_EXP_NORM) {
+        var text = "matrix exponential failed: the Frobenius norm {} is past 2^52, "
+            + "where the rounding of an entry leaves no digit of the result";
+        return _kana_invalid(err, text, norm);
+    }
+    var mem: KanaRegion;
+    var own = _kana_bridge_enter(&mem);
+    var m: i64[1];
+    e = kana_bridge_operator_to_matrix(&m, op, err);
+    if (e == KANA_ERR_NONE) { e = _kana_bridge_give(out, cmat_exp(m[0]), err); }
+    _kana_bridge_leave(&mem, own);
+    return e;
+}
+
+# Makes `out` the commutator [a, b] = ab − ba, by hisab's cmat_commutator.
+fn kana_bridge_commutator(out: *KanaOperator, a: *KanaOperator, b: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_bridge_bracket(out, a, b, 0, err);
+}
+
+# Makes `out` the anticommutator {a, b} = ab + ba, by hisab's cmat_anticommutator.
+fn kana_bridge_anticommutator(out: *KanaOperator, a: *KanaOperator, b: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_bridge_bracket(out, a, b, 1, err);
+}
+
+# The commutator, or with `anti` 1 the anticommutator.
+fn _kana_bridge_bracket(out: *KanaOperator, a: *KanaOperator, b: *KanaOperator, anti, err: *KanaError): i64 {
+    if (a.dim != b.dim) {
+        var text = "commutator failed: invalid input: inner dimension mismatch: {i} vs {i}";
+        if (anti == 1) { text = "anticommutator failed: invalid input: inner dimension mismatch: {i} vs {i}"; }
+        return _kana_invalid(err, text, a.dim, b.dim);
+    }
+    var e = _kana_bridge_fits("failed to convert operator to ComplexMatrix", a.dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var mem: KanaRegion;
+    var own = _kana_bridge_enter(&mem);
+    var ms: i64[2];
+    e = _kana_bridge_pair(&ms, a, b, err);
+    if (e == KANA_ERR_NONE) {
+        var m = 0;
+        if (anti == 1) {
+            m = cmat_anticommutator(ms[0], ms[1]);
+        } else {
+            m = cmat_commutator(ms[0], ms[1]);
+        }
+        e = _kana_bridge_give(out, m, err);
+    }
+    _kana_bridge_leave(&mem, own);
+    return e;
+}

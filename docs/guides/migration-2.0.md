@@ -46,7 +46,24 @@ kana_circuit_grover(&c, 2, 1, &marks_11, 0, &err);
 
 `call.qubits` is a `*i64`, so `+ 1` is the next qubit. A code other than 0 ends the build and is returned.
 
+## The bridge (2.1.0)
+
+`hisab-bridge` is `dist/kana-bridge.cyr`, after the core and after hisab's own bundle. A hisab value is a handle: `HComplex`, a
+`ComplexMatrix`, or a vector, hisab's form of a `Vec<Complex>`, the 16 bytes of each number in a row, with its length kept beside it.
+
+| Rust `bridge::` | Cyrius |
+|---|---|
+| `to_complex(c)`, `from_complex(c)` | `kana_bridge_to_complex(&h, &z)`, `kana_bridge_from_complex(&z, h)` |
+| `to_complex_vec(&v)`, `from_complex_vec(&v)` | `kana_bridge_to_complex_vec(&h, v, n)`, `kana_bridge_from_complex_vec(&buf, h, n)` |
+| `state_to_complex(&s)`, `state_from_complex(&v)` | `kana_bridge_state_to_complex(&h, &s)`, `kana_bridge_state_from_complex(&s, h, n)` |
+| `operator_to_matrix(&op)`, `operator_from_matrix(&m)` | `kana_bridge_operator_to_matrix(&m, &op)`, `kana_bridge_operator_from_matrix(&op, m)` |
+| `density_to_matrix(&dm)`, `density_from_matrix(&m)` | `kana_bridge_density_to_matrix(&m, &dm)`, `kana_bridge_density_from_matrix(&dm, m)` |
+| `kronecker(&a, &b)`, `matrix_exp(&op)` | `kana_bridge_kronecker(&out, &a, &b)`, `kana_bridge_matrix_exp(&out, &op)` |
+| `commutator(&a, &b)`, `anticommutator(&a, &b)` | `kana_bridge_commutator(&out, &a, &b)`, `kana_bridge_anticommutator(&out, &a, &b)` |
+
+A value that a `to` function gives is in hisab's allocation scope, `hisab_alloc_scope`: with none set, the global heap, never freed.
+
 ## Not carried
 
-`bridge`, until after the port. `zero`'s panic, `Debug`, `prelude`, and the Cargo features: the core bundle has all of them, and a program
-pays for what it calls.
+`bridge`'s `is_unitary`, `is_hermitian` and `eigenvalues_hermitian`, until hisab has them. `zero`'s panic, `Debug`, `prelude`, and the
+Cargo features: the core bundle has all of them, and a program pays for what it calls.

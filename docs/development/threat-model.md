@@ -22,6 +22,16 @@ Cyrius does not check memory as Rust does. What stands in its place: every suite
 checked (`--bounds`), each ends by counting live blocks, and allocations are made to fail one by one. A caller can still go wrong where
 1.1.1's could not: a record that was not initialised, two threads on one record, or an address with fewer numbers behind it than was said.
 
+## The hisab bridge
+
+- A hisab value given to the bridge is a handle, trusted as hisab trusts its own: 0, what hisab gives for a refusal, is refused; any other
+  is read, a ComplexMatrix at hisab's documented layout. Its entries go through the same checks as any operator's or density matrix's.
+- Matrices past hisab's cap, 65,536 entries, are refused before hisab is called, and so is an exponential of a norm past 2^52. The most a
+  bridge call takes is an exponential of 8 qubits: three matrices of 1 MiB for each of its 20 terms and one for each squaring, which the
+  region keeps until it returns. With 8 squarings that asked for 74.4 MB and held 133 MB of the freelist; 52, the most the guard leaves, ask some 118 MB.
+- What hisab allocates for one of the four operations is freed before it returns, unless the caller has set a scope. hisab's scope is the
+  process's: another thread's hisab call during a bridge operation would take memory that is then freed.
+
 ## Denial of service
 
 - A state takes 16 · 2^n bytes, 4 GiB at most; `kana_state_memory_bytes` says beforehand.

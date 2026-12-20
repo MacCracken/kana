@@ -1,0 +1,100 @@
+# bridge.cyr — kana with hisab: the algebra hisab does on kana's operators, and a state that goes to hisab and back.
+#
+# A program that takes the bridge has hisab from a [deps.hisab] of its own, which puts dist/hisab.cyr before all else.
+# kana's own tree has hisab for its tests alone, so this example names the copy that `cyrius deps` put in lib/.
+
+include "lib/hisab.cyr"
+include "dist/kana.cyr"
+include "dist/kana-bridge.cyr"
+include "docs/examples/print.cyr"
+
+# Prints entry (row, col) of the 2 × 2 operator as (re, im), after `name`.
+fn say_entry(name: cstring, op: *KanaOperator, row, col): i64 {
+    var z: KanaComplex;
+    kana_operator_element(&z, op, row, col);
+    say(name);
+    say(" at (");
+    print_num(row);
+    say(", ");
+    print_num(col);
+    say("): (");
+    say_fixed(z.re, 4);
+    say(", ");
+    say_fixed(z.im, 4);
+    return println(")");
+}
+
+# Runs the example.
+fn main(): i64 {
+    alloc_init();
+    var err: KanaError;
+    var a: KanaOperator;
+    var b: KanaOperator;
+    var out: KanaOperator;
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    kana_error_init(&err);
+    kana_operator_init(&a);
+    kana_operator_init(&b);
+    kana_operator_init(&out);
+    kana_state_init(&s);
+    kana_state_init(&t);
+
+    check(kana_operator_pauli_x(&a, &err), &err);
+    check(kana_operator_pauli_y(&b, &err), &err);
+    check(kana_bridge_commutator(&out, &a, &b, &err), &err);
+    say_entry("[X, Y]", &out, 0, 0);
+    say_entry("[X, Y]", &out, 1, 1);
+    check(kana_operator_pauli_z(&b, &err), &err);
+    check(kana_bridge_anticommutator(&out, &a, &b, &err), &err);
+    say_entry("{X, Z}", &out, 0, 1);
+
+    var m: f64[8];
+    memset(&m, 0, 64);
+    check(kana_state_zero(&s, 1, &err), &err);
+    var k = 1;
+    while (k <= 4) {                             # e^(−iθY/2) is Ry(θ): its generator is real
+        var theta: f64 = 0.5 * f64_from(k);
+        m[2] = -0.5 * theta;
+        m[4] = 0.5 * theta;
+        check(kana_operator_new(&a, 2, &m, 4, &err), &err);
+        check(kana_bridge_matrix_exp(&out, &a, &err), &err);
+        check(kana_operator_apply(&t, &out, &s, &err), &err);
+        var there, p = kana_state_probability(&t, 1);
+        say("theta = ");
+        say_fixed(theta, 1);
+        say_line(": P(1) = ", p);
+        k = k + 1;
+    }
+
+    check(kana_operator_hadamard(&a, &err), &err);
+    check(kana_bridge_kronecker(&out, &a, &a, &err), &err);
+    check(kana_state_zero(&s, 2, &err), &err);
+    check(kana_operator_apply(&t, &out, &s, &err), &err);
+    var there0, p0 = kana_state_probability(&t, 0);
+    var there3, p3 = kana_state_probability(&t, 3);
+    say("H ⊗ H on |00>: P(00) = ");
+    say_fixed(p0, 4);
+    say_line(", P(11) = ", p3);
+
+    var x: i64[1];
+    var v: i64[1];
+    check(kana_operator_pauli_x(&a, &err), &err);
+    check(kana_bridge_operator_to_matrix(&x, &a, &err), &err);
+    check(kana_state_zero(&s, 1, &err), &err);
+    check(kana_bridge_state_to_complex(&v, &s, &err), &err);
+    check(kana_bridge_state_from_complex(&t, cmat_mul_vec(x[0], v[0]), 2, &err), &err);
+    var there1, p1 = kana_state_probability(&t, 1);
+    say_line("hisab's X on |0>, back in kana: P(1) = ", p1);
+
+    kana_operator_drop(&a);
+    kana_operator_drop(&b);
+    kana_operator_drop(&out);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    kana_error_drop(&err);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

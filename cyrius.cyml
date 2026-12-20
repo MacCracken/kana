@@ -52,6 +52,19 @@ modules = ["src/parallel.cyr"]
 [lib.ai]
 modules = ["src/ai.cyr"]
 
+# The conversions to hisab's types, and the operator algebra hisab does. A program that takes it has hisab through a
+# [deps.hisab] of its own, as the one below, and lists dist/hisab.cyr before this bundle.
+[lib.bridge]
+modules = ["src/bridge.cyr"]
+
+# hisab, for the bridge's suite alone: test, bench and fuzz compiles. The core stands on the stdlib only. Pinned at the
+# release tag; hisab's own tree, in work, is not read. When the pin moves: `cyrius deps`, then `scripts/gates.sh`.
+[deps.hisab]
+git = "https://github.com/MacCracken/hisab.git"
+tag = "3.5.0"
+modules = ["dist/hisab.cyr"]
+scope = "test"
+
 # Test, bench and fuzz compiles only. `thread` is what src/parallel.cyr stands on, and `sandhi` and what it asks for what
 # src/ai.cyr does; a program that takes one of those bundles lists them itself.
 [test]

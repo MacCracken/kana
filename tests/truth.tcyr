@@ -5,23 +5,33 @@
 # part of its bound, and with a digest of every bit the library gave, which must be the same on every target.
 
 include "tests/library.cyr"
+include "src/bridge.cyr"
 
 const ROOM = 160;                    # integers, inputs or outputs a row may have
 
-var ints: i64[ROOM];
-var xs: f64[ROOM];
-var want: f64[ROOM];
-var got: f64[ROOM];
+# The row's numbers, and the functions met, with their rows and worst parts of a bound: on the heap, which main fills.
+# Static, they and hisab's globals, which every suite has, came to more than the compiler's 128 KiB of static data.
+var ints: *i64 = 0;
+var xs: *f64 = 0;
+var want: *f64 = 0;
+var got: *f64 = 0;
 var int_count = 0;
 var x_count = 0;
 var want_count = 0;
 var got_count = 0;
 
-var names: i64[64];                  # the functions met, with their rows and worst parts of a bound
-var rows: i64[64];
-var worst: f64[64];
+var names: *i64 = 0;
+var rows: *i64 = 0;
+var worst: *f64 = 0;
 var known = 0;
 var digest = 1469598103934665603;    # FNV-1a, 64 bits
+
+# `n` i64s, all 0, that nothing frees.
+fn words(n): *i64 {
+    var p = alloc(8 * n);
+    memset(p, 0, 8 * n);
+    return p;
+}
 
 # One hex digit's value, or -1.
 fn digit(c): i64 {
@@ -96,7 +106,7 @@ fn is(name, s: cstring): i64 {
 
 # Input number k on, as f64s.
 fn input(k): *f64 {
-    return &xs + 8 * k;
+    return xs + k;
 }
 
 # Calls a function of one or two density matrices. Returns 0 for a name that is none, 1 when it ran, or -1 when the
@@ -113,7 +123,7 @@ fn of_matrices(name): i64 {
     var m = n;
     if (int_count == 2) { m = n * ints[1]; }
     var size = 2 * m * m;
-    var e = kana_density_new(&rho, m, &xs, m * m);
+    var e = kana_density_new(&rho, m, xs, m * m);
     var ran = 1;
     if (x_count == 2 * size) { e = e | kana_density_new(&sigma, m, input(size), m * m); }
     if (is(name, "eigenvalues") == 1) {
@@ -159,25 +169,25 @@ fn of_states(name): i64 {
     var e = KANA_ERR_NONE;
     var ran = 1;
     if (is(name, "schmidt") == 1) {
-        e = kana_schmidt_decomposition(&b, &xs, x_count / 2, ints[0], ints[1]);
+        e = kana_schmidt_decomposition(&b, xs, x_count / 2, ints[0], ints[1]);
         gave(b.ptr, b.len);
     } elif (is(name, "concurrence") == 1) {
-        gave_one(kana_concurrence_pure(&xs, 4));
+        gave_one(kana_concurrence_pure(xs, 4));
     } elif (is(name, "bloch_vector") == 1) {
         var v: KanaBlochVector;
-        e = kana_state_new(&s, &xs, 2) | kana_state_bloch_vector(&v, &s);
+        e = kana_state_new(&s, xs, 2) | kana_state_bloch_vector(&v, &s);
         gave(&v, 3);
     } elif (is(name, "bloch_angles") == 1) {
         var a: KanaBlochAngles;
-        e = kana_state_new(&s, &xs, 2) | kana_state_bloch_angles(&a, &s);
+        e = kana_state_new(&s, xs, 2) | kana_state_bloch_angles(&a, &s);
         gave(&a, 2);
     } elif (is(name, "inner") == 1) {
-        e = kana_state_new(&s, &xs, ints[0]) | kana_state_new(&t, input(2 * ints[0]), ints[0]);
+        e = kana_state_new(&s, xs, ints[0]) | kana_state_new(&t, input(2 * ints[0]), ints[0]);
         e = e | kana_state_inner_product(&z, &s, &t);
         gave(&z, 2);
     } elif (is(name, "collapsed") == 1) {
         var bit: i64[1];
-        e = kana_state_new(&s, &xs, x_count / 2);
+        e = kana_state_new(&s, xs, x_count / 2);
         # The random number that finds the bit wanted: the first for 0, and the last for 1.
         var r: f64 = 0.0;
         if (ints[2] == 1) { r = 0.9999999999999999; }
@@ -187,7 +197,7 @@ fn of_states(name): i64 {
     } elif (is(name, "fourier") == 1) {
         var c: KanaCircuit;
         kana_circuit_init(&c);
-        e = kana_state_new(&s, &xs, x_count / 2) | kana_circuit_qft(&c, ints[0]) | kana_circuit_execute_on(&t, &c, &s);
+        e = kana_state_new(&s, xs, x_count / 2) | kana_circuit_qft(&c, ints[0]) | kana_circuit_execute_on(&t, &c, &s);
         gave(kana_state_amplitudes(&t), x_count);
         kana_circuit_drop(&c);
     } elif (is(name, "circuit") == 1) {
@@ -255,21 +265,21 @@ fn of_operators(name): i64 {
         gave(kana_operator_elements(&u), 8);
     } elif (is(name, "zyz") == 1) {
         var a: KanaZyz;
-        e = kana_operator_new(&u, 2, &xs, 4) | kana_operator_zyz_decomposition(&a, &u);
+        e = kana_operator_new(&u, 2, xs, 4) | kana_operator_zyz_decomposition(&a, &u);
         e = e | kana_operator_from_zyz(&u, a.global_phase, a.beta, a.gamma, a.delta);
         gave(kana_operator_elements(&u), 8);
     } elif (is(name, "kak") == 1) {
         var k: KanaKak;
-        e = kana_operator_new(&u, 4, &xs, 16) | kana_operator_kak_decomposition(&k, &u);
+        e = kana_operator_new(&u, 4, xs, 16) | kana_operator_kak_decomposition(&k, &u);
         gave(&k, 3);
     } elif (is(name, "formation") == 1) {
         gave_one(kana_entanglement_of_formation(xs[0]));
     } elif (is(name, "evolution") == 1) {
-        e = kana_operator_new(&u, n, &xs, n * n) | kana_hamiltonian_new(&h, &u);
+        e = kana_operator_new(&u, n, xs, n * n) | kana_hamiltonian_new(&h, &u);
         e = e | kana_hamiltonian_evolution_operator(&u, &h, xs[size]);
         gave(kana_operator_elements(&u), size);
     } elif (is(name, "lindblad") == 1) {
-        e = kana_operator_new(&u, n, &xs, n * n) | kana_hamiltonian_new(&h, &u);
+        e = kana_operator_new(&u, n, xs, n * n) | kana_hamiltonian_new(&h, &u);
         e = e | kana_operator_new(&v, n, input(size), n * n) | kana_hamiltonian_add_dissipator(&h, xs[3 * size], &v);
         e = e | kana_density_new(&rho, n, input(2 * size), n * n);
         e = e | kana_hamiltonian_evolve_density(&rho, &h, &rho, xs[3 * size + 1], ints[1]);
@@ -280,9 +290,25 @@ fn of_operators(name): i64 {
         if (n == 2) { e = kana_channel_phase_damping(&ch, xs[0]); }
         e = e | kana_density_new(&rho, 2, input(1), 4) | kana_channel_apply(&rho, &ch, &rho);
         gave(kana_density_elements(&rho), 8);
+    } elif (is(name, "matrix_exp") == 1) {
+        e = kana_operator_new(&u, n, xs, n * n) | kana_bridge_matrix_exp(&u, &u);
+        gave(kana_operator_elements(&u), size);
+    } elif (is(name, "commutator") + is(name, "anticommutator") == 1) {
+        e = kana_operator_new(&u, n, xs, n * n) | kana_operator_new(&v, n, input(size), n * n);
+        if (ints[1] == 1) {
+            e = e | kana_bridge_anticommutator(&u, &u, &v);
+        } else {
+            e = e | kana_bridge_commutator(&u, &u, &v);
+        }
+        gave(kana_operator_elements(&u), size);
+    } elif (is(name, "kronecker") == 1) {
+        var m = ints[1];
+        e = kana_operator_new(&u, n, xs, n * n) | kana_operator_new(&v, m, input(size), m * m);
+        e = e | kana_bridge_kronecker(&u, &u, &v);
+        gave(kana_operator_elements(&u), size * m * m);
     } elif (is(name, "expectation") == 1) {
         var z: KanaComplex;
-        e = kana_operator_new(&u, n, &xs, n * n) | kana_density_new(&rho, n, input(size), n * n);
+        e = kana_operator_new(&u, n, xs, n * n) | kana_density_new(&rho, n, input(size), n * n);
         e = e | kana_expectation_value(&z, &u, &rho);
         gave(&z, 2);
     } else {
@@ -323,10 +349,10 @@ fn take(p, end, line): i64 {
     int_count = read_ints(p, q);
     p = q + 1;
     q = field_end(p);
-    x_count = read_floats(p, q, &xs);
+    x_count = read_floats(p, q, xs);
     p = q + 1;
     q = field_end(p);
-    want_count = read_floats(p, q, &want);
+    want_count = read_floats(p, q, want);
     var bound: f64[1];
     if (int_count < 0 || x_count < 0 || want_count <= 0 || read_floats(q + 1, end, &bound) != 1) {
         return said(name, line, "is no row");
@@ -349,7 +375,7 @@ fn take(p, end, line): i64 {
         }
         d = d / bound[0];                        # first, or the square of a tiny error would be 0
         off = off + d * d;
-        digest = (digest ^ load64(&got + 8 * k)) * 1099511628211;
+        digest = (digest ^ load64(got + k)) * 1099511628211;
         k = k + 1;
     }
     var part: f64 = f64_sqrt(off);
@@ -383,6 +409,13 @@ fn said(name, line, what: cstring): i64 {
 # Runs the suite.
 fn main(): i64 {
     var live = begin();
+    ints = words(ROOM);
+    xs = floats(ROOM);
+    want = floats(ROOM);
+    got = floats(ROOM);
+    names = words(64);
+    rows = words(64);
+    worst = floats(64);
     test_group("the truth gate");
     var size: i64[1];
     var text = file_read_whole_max("tests/golden/truth.tsv", 67108864, &size);

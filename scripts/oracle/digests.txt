@@ -1,1 +1,1 @@
-05157f14cad13d94c8b79a27f3ef2f6e4b407f0121ceb2504e0c26a95c43e8d0  tests/golden/truth.tsv
+a17ab05634d9faa76a21f84eb541ad99effdd12701c4f27b183b83a54d12cab9  tests/golden/truth.tsv

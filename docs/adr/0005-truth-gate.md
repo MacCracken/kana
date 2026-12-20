@@ -20,7 +20,8 @@ vector, must be within
 where the spread is how far the exact result moves, summed over the inputs, when each moves by half an ulp. An ill-conditioned question
 is then not blamed on the formula, and a formula that loses digits is not excused by it.
 
-- **K = 16**, the family's. It is never raised for one function. The worst of 24 functions over 1,973 rows uses 0.42 of it.
+- **K = 16**, the family's. It is never raised for one function. The worst of 28 functions over 2,186 rows uses 0.50 of it: the bridge's
+  `matrix_exp`, which is hisab's `cmat_exp` (2.1.0). Without the bridge, 0.42.
 - **The same bits everywhere** is a check of its own: the suite prints a digest of every bit the library gave, which must be equal on
   the three targets.
 - **The corpus is generated and not committed**; its sha256 is, in `scripts/oracle/digests.txt`.
@@ -37,6 +38,7 @@ is then not blamed on the formula, and a formula that loses digits is not excuse
 | the small eigenvalue of a 2 × 2 matrix as a difference | 3 |
 | fidelity as Tr ρσ when the purity is within 1e-10 of 1 | 2 |
 | eigenvalues up to 1e-15 left out of an entropy | 1 |
+| 1.1.1's bridge `matrix_exp`, through hisab 1.4.0: 20 terms of the series once ‖A‖_F ≤ 5.37 (2.1.0) | 45 |
 | concurrence by the root of a sum of squares, which underflows | 1 |
 
 The last was not caught at first: the suite squared the errors before it compared them, and a tiny one vanished. It now divides by the

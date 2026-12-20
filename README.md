@@ -41,19 +41,20 @@ fn main(): i64 {
 | **A safe builder** | qubit handles that a gate uses up: no qubit is cloned |
 | **JSON** | for every type, as the Rust crate 1.x wrote it |
 
-Two bundles more, for programs that want them: `dist/kana-parallel.cyr` puts large registers on threads, and `dist/kana-ai.cyr` registers with
-daimon.
+Three bundles more, for programs that want them: `dist/kana-parallel.cyr` puts large registers on threads, `dist/kana-ai.cyr` registers with
+daimon, and `dist/kana-bridge.cyr` hands kana's states and operators to [hisab](https://github.com/MacCracken/hisab) and back.
 
 ## Accuracy
 
-Every numeric function is held to its exact value, worked out in 256-bit arithmetic from its definition: 1,973 calls of 24 functions, each within
-16 units of what its input determines, and 93 % within one. Results are the same **to the last bit** on x86_64 Linux, x86_64 Windows and aarch64.
+Every numeric function is held to its exact value, worked out in 256-bit arithmetic from its definition: 2,186 calls of 28 functions, each within
+16 units of what its input determines, and 92 % within one. Results are the same **to the last bit** on x86_64 Linux, x86_64 Windows and aarch64.
 [How](docs/adr/0005-truth-gate.md).
 
 ## From the Rust crate
 
 Kana was a Rust crate up to 1.1.1, which stays on crates.io. [Migration](docs/guides/migration-2.0.md), [what changed](docs/adr/0006-port-api-divergences.md),
-and [what it costs](docs/benchmarks-rust-v-cyrius.md). The conversions to hisab's types are still to come.
+and [what it costs](docs/benchmarks-rust-v-cyrius.md). The conversions to hisab's types came in 2.1.0, but for three functions that hisab
+does not have yet.
 
 ## Consumers
 

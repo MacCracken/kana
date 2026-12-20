@@ -22,9 +22,13 @@ safe          KanaQuantumBuilder: circuits through handles that are used once
 --------------------------------------------------------------------------------------
 parallel      gates and samples on threads          (dist/kana-parallel.cyr, with `thread`)
 ai            registration with daimon              (dist/kana-ai.cyr, with `sandhi`)
+bridge        kana's types as hisab's, and back;    (dist/kana-bridge.cyr, after hisab's dist/hisab.cyr)
+              hisab's algebra on operators
 ```
 
-1.1.1's `bridge`, the conversions to hisab's types, is held until after the port ([ADR 0004](../adr/0004-cyrius-port-rust-spec-accuracy-reference.md)).
+The bridge stands on hisab, which kana's own tree has for its tests alone ([ADR 0008](../adr/0008-hisab-bridge.md)). What a bridge `to`
+function gives is hisab's, in the caller's `hisab_alloc_scope`; its four operations put hisab's working memory in a region of kana's, freed
+before they return, unless the caller has set a scope.
 
 ## Rules that every function keeps
 
@@ -57,7 +61,8 @@ result is the same to the last bit.
 
 Without `KANA_LOGGING` the core has no state of its own: threads may use it freely on records of their own, and read one record
 together. Two must not use one record while either writes it. sakshi's spans are one stack for the process, so a program that defines
-`KANA_LOGGING` calls kana from one thread at a time. Set `kana_parallel_set_threads` before starting threads.
+`KANA_LOGGING` calls kana from one thread at a time. Set `kana_parallel_set_threads` before starting threads. hisab's allocation scope is
+one for the process too: while a bridge operation runs, no other thread calls hisab.
 
 ## Boundaries
 

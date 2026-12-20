@@ -87,8 +87,27 @@
 - [x] Builder handles that are of one builder; `parallel` functions that return their error
 - [x] The release: the tag `2.0.0`
 - [x] The audit after it, and its repairs: 2.0.1
-- [ ] The hisab bridge, as a bundle of its own
+- [x] The hisab bridge, as a bundle of its own: V2.1
 - [ ] joshua and kiran
+
+## V2.1 — The hisab bridge
+
+1.1.1's `bridge.rs` on hisab 3.5.0, the Cyrius library ([ADR 0008](../adr/0008-hisab-bridge.md)).
+
+- [x] `dist/kana-bridge.cyr`: 14 of its 17 functions. Complex numbers, vectors, states, operators and density matrices to hisab's types
+  and back; the Kronecker product, the exponential, the commutator and the anticommutator, which hisab works out
+- [x] hisab as a test-scope dependency at the release tag: the core stands on the stdlib alone
+- [x] The four operations in the truth gate, 213 rows; 8 of the module's 10 tests; a sixth example, on three targets; `tests/bridge.bcyr`
+- [ ] **What is still in Rust only**: hisab 1.4.0, the Rust crate, has these, and the Cyrius hisab does not yet (its audit's D161,
+  demand-gated: kana's ask is the demand). Each comes to the bridge when hisab has it, with its held test:
+  - [ ] `is_unitary(op, tol)`: hisab's `ComplexMatrix::is_unitary`, ‖U†U − I‖_F < tol, false for a matrix that is not square.
+    `test_is_unitary_hadamard`
+  - [ ] `is_hermitian(rho, tol)`: hisab's `ComplexMatrix::is_hermitian`, |a_rc − ā_cr|² ≤ tol² for every r ≤ c
+  - [ ] `eigenvalues_hermitian(rho)`: hisab's `eigen_hermitian(m, 1e-12, 1000)`, complex Jacobi rotations, in the truth gate beside kana's
+    own. `test_eigenvalues_pure_state`
+- [ ] The pin on hisab's release for cyrius 6.7.24, in work in its tree: then no hisab warning is left for `scripts/gates.sh` to pass, and
+  `HISAB_OWN` goes
+- [x] The bridge's benches in `bench-history.csv`, run on a quiet machine; kana's 62 the same as 2.0.1's at the median
 
 ## V2.x — Advanced Compilation & Simulation
 
@@ -120,6 +139,6 @@ Each with its own ADR and truth rows.
 
 | Domain | Owned by | NOT kana |
 |--------|----------|----------|
-| Complex linear algebra | hisab | kana uses hisab's num module |
+| Complex linear algebra | hisab | kana's bridge hands hisab its operators; the core has the few kernels it stands on |
 | Quantum simulation scheduling | joshua | kana provides primitives only |
 | Quantum chemistry | future crate | kana is general QM, not molecular |

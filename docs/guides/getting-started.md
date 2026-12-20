@@ -26,7 +26,7 @@ fn main(): i64 {
 }
 ```
 
-Every record is initialised before it is used and dropped after. [`docs/examples/`](../examples/) has five whole programs, which the
+Every record is initialised before it is used and dropped after. [`docs/examples/`](../examples/) has six whole programs, which the
 gate builds and runs on three targets:
 
 | Example | Shows |
@@ -36,6 +36,7 @@ gate builds and runs on three targets:
 | `noise.cyr` | channels, purity, entropy, fidelities |
 | `evolution.cyr` | Schrödinger's and Lindblad's equations |
 | `builder.cyr` | qubit handles, and a copy that is refused |
+| `bridge.cyr` | hisab's algebra on kana's operators, and a state that goes to hisab and back |
 
 Coming from the Rust crate: [migration to 2.0](migration-2.0.md).
 
@@ -47,6 +48,20 @@ Coming from the Rust crate: [migration to 2.0](migration-2.0.md).
 | `KANA_PARALLEL` | threads for gates on 17 qubits or more | `thread`, and `dist/kana-parallel.cyr` after the core |
 
 `dist/kana-ai.cyr`, also after the core, registers kana with daimon. It needs `sandhi` and the leaves that asks for.
+
+`dist/kana-bridge.cyr`, after the core, turns kana's types into hisab's and back, and has hisab work out the Kronecker product, the
+exponential and the (anti)commutator of operators. It needs hisab 3.5.0 or later, from a `[deps.hisab]` of the program's own, which puts
+`dist/hisab.cyr` first:
+
+```toml
+[deps.hisab]
+git = "https://github.com/MacCracken/hisab.git"
+tag = "3.5.0"
+modules = ["dist/hisab.cyr"]
+```
+
+What a `kana_bridge_*_to_*` function gives is hisab's, so `hisab_alloc_scope` says where it lives; with no scope, that is the global heap,
+never freed. The others free hisab's working memory before they return.
 
 ## Work on it
 

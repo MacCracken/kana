@@ -1,0 +1,520 @@
+# bridge.tcyr — 1.1.1's tests of bridge.rs, and what the port adds: hisab's layout, its limits, refused memory and
+# where hisab's working memory goes. hisab is the test scope's [deps.hisab], prepended to every suite.
+
+include "tests/library.cyr"
+include "src/bridge.cyr"
+
+# Asserts that the two operators have the same dimension and every entry within tol.
+fn same_operator(a: *KanaOperator, b: *KanaOperator, tol: f64, name): i64 {
+    if (assert_eq(kana_operator_dim(a), kana_operator_dim(b), name) == 0) { return 0; }
+    var n = kana_operator_dim(a);
+    return assert_near_all(kana_operator_elements(a), kana_operator_elements(b), 2 * n * n, tol, name);
+}
+
+# Makes `op` an n × n operator of pseudo-random entries, which need not be unitary.
+fn random_operator(op: *KanaOperator, n): i64 {
+    var m: *f64 = floats(2 * n * n);
+    var k = 0;
+    while (k < 2 * n * n) {
+        m[k] = random();
+        k = k + 1;
+    }
+    return ok(kana_operator_new(op, n, m, n * n), "a pseudo-random operator");
+}
+
+# Complex numbers, and vectors of them, there and back.
+# rust src/bridge.rs: test_complex_roundtrip, test_complex_vec_roundtrip
+fn complex_numbers() {
+    test_group("complex numbers");
+    var z: KanaComplex;
+    var back: KanaComplex;
+    var c: i64[1];
+    var err: KanaError;
+    kana_error_init(&err);
+    z.re = 0.5;
+    z.im = -0.3;
+    ok(kana_bridge_to_complex(&c, &z), "to hisab");
+    assert_eq(HComplex_re(c[0]), 0x3FE0000000000000, "the real part, 0.5");
+    assert_eq(HComplex_im(c[0]), 0xBFD3333333333333, "the imaginary part, -0.3");
+    ok(kana_bridge_from_complex(&back, c[0]), "and back");
+    assert(memeq(&back, &z, 16) == 1, "to the bit");
+    refused(kana_bridge_from_complex(&back, 0, &err), KANA_ERR_INVALID_PARAMETER, "a Complex hisab refused");
+    assert(memeq(&back, &z, 16) == 1, "leaves the output as it was");
+    var v: f64[6];
+    v[0] = 1.0;
+    v[1] = 0.0;
+    v[2] = 0.0;
+    v[3] = 1.0;
+    v[4] = -1.0;
+    v[5] = 0.5;
+    var h: i64[1];
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(kana_bridge_to_complex_vec(&h, &v, 3), "three to hisab");
+    assert(memeq(h[0], &v, 48) == 1, "as hisab has them, each re then im");
+    ok(kana_bridge_from_complex_vec(&b, h[0], 3), "and back");
+    assert_eq(b.len, 3, "three");
+    assert(memeq(b.ptr, &v, 48) == 1, "to the bit");
+    ok(kana_bridge_to_complex_vec(&h, &v, 0), "none");
+    assert_eq(h[0], 0, "is the address 0");
+    ok(kana_bridge_from_complex_vec(&b, 0, 0), "and back");
+    assert_eq(b.len, 0, "to none");
+    refused(kana_bridge_to_complex_vec(&h, &v, -1), KANA_ERR_INVALID_PARAMETER, "-1 of them");
+    refused(kana_bridge_to_complex_vec(&h, &v, 1 << 62), KANA_ERR_INVALID_PARAMETER, "2^62");
+    refused(kana_bridge_from_complex_vec(&b, 0, 2, &err), KANA_ERR_INVALID_PARAMETER, "a vector hisab refused");
+    var says = "invalid parameter: no hisab vector: 0 is what hisab gives for one it refused";
+    assert_streq(text_of(&err), says, "... says so");
+    refused(kana_bridge_from_complex_vec(&b, h[0], -2), KANA_ERR_INVALID_PARAMETER, "-2 back");
+    kana_buf_drop(&b);
+    kana_error_drop(&err);
+    return 0;
+}
+
+# A state, there and back; and what a state is.
+# rust src/bridge.rs: test_state_roundtrip
+fn states() {
+    test_group("states");
+    var s: KanaStateVector;
+    var back: KanaStateVector;
+    kana_state_init(&s);
+    kana_state_init(&back);
+    var h: i64[1];
+    ok(kana_state_zero(&s, 2), "|00⟩");
+    ok(kana_bridge_state_to_complex(&h, &s), "to hisab");
+    ok(kana_bridge_state_from_complex(&back, h[0], 4), "and back");
+    assert_eq(kana_state_num_qubits(&back), 2, "two qubits");
+    assert(memeq(kana_state_amplitudes(&back), kana_state_amplitudes(&s), 64) == 1, "to the bit");
+    random_seed(7);
+    random_state(&s, 5);
+    ok(kana_bridge_state_to_complex(&h, &s), "five qubits");
+    ok(kana_bridge_state_from_complex(&back, h[0], 32), "and back");
+    assert(memeq(kana_state_amplitudes(&back), kana_state_amplitudes(&s), 512) == 1, "to the bit");
+    var v: *f64 = _kana_f64s(h[0]);
+    v[0] = 2.0;
+    refused(kana_bridge_state_from_complex(&back, h[0], 32), KANA_ERR_NOT_NORMALIZED, "not normalized");
+    refused(kana_bridge_state_from_complex(&back, h[0], 3), KANA_ERR_INVALID_PARAMETER, "three amplitudes");
+    refused(kana_bridge_state_from_complex(&back, 0, 4), KANA_ERR_INVALID_PARAMETER, "a vector hisab refused");
+    refused(kana_bridge_state_from_complex(&back, h[0], 0), KANA_ERR_INVALID_PARAMETER, "none");
+    assert_eq(kana_state_num_qubits(&back), 5, "and the output is as it was");
+    kana_state_drop(&s);
+    kana_state_drop(&back);
+    return 0;
+}
+
+# Operators and density matrices, there and back; hisab's layout; and what hisab cannot hold.
+# rust src/bridge.rs: test_operator_roundtrip, test_density_roundtrip
+fn matrices() {
+    test_group("operators and density matrices");
+    var op: KanaOperator;
+    var back: KanaOperator;
+    var rho: KanaDensityMatrix;
+    var rho2: KanaDensityMatrix;
+    var err: KanaError;
+    kana_operator_init(&op);
+    kana_operator_init(&back);
+    kana_density_init(&rho);
+    kana_density_init(&rho2);
+    kana_error_init(&err);
+    var m: i64[1];
+    ok(kana_operator_hadamard(&op), "H");
+    ok(kana_bridge_operator_to_matrix(&m, &op), "to hisab");
+    assert(cmat_rows(m[0]) == 2 && cmat_cols(m[0]) == 2, "2 × 2");
+    ok(kana_bridge_operator_from_matrix(&back, m[0]), "and back");
+    same_operator(&back, &op, 0.0, "to the bit");
+    random_seed(11);
+    random_operator(&op, 5);
+    ok(kana_bridge_operator_to_matrix(&m, &op), "a 5 × 5");
+    var e: *f64 = kana_operator_elements(&op);
+    var bad = 0;
+    var i = 0;
+    while (i < 25) {
+        var c = cmat_get(m[0], i / 5, i % 5);
+        if (HComplex_re(c) != load64(e + 2 * i) || HComplex_im(c) != load64(e + 2 * i + 1)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "hisab reads each entry where kana put it");
+    var z = cx_new(0.25, -4.0);
+    cmat_set(m[0], 3, 1, z);
+    ok(kana_bridge_operator_from_matrix(&back, m[0]), "and an entry hisab put");
+    assert_entry(kana_operator_elements(&back), 5, 3, 1, 0.25, -4.0, 0.0, "is where kana reads it");
+    var kept: KanaOperator;
+    kana_operator_init(&kept);
+    ok(kana_operator_clone(&kept, &back), "kept");
+    var amps: f64[4];
+    amps[0] = 1.0;
+    amps[1] = 0.0;
+    amps[2] = 0.0;
+    amps[3] = 0.0;
+    ok(kana_density_from_pure_state(&rho, &amps, 2), "|0⟩⟨0|");
+    ok(kana_bridge_density_to_matrix(&m, &rho), "to hisab");
+    ok(kana_bridge_density_from_matrix(&rho2, m[0]), "and back");
+    var one: KanaComplex;
+    kana_density_element(&one, &rho2, 0, 0);
+    assert_same(one.re, 1.0, "is 1 at (0, 0)");
+    assert(memeq(kana_density_elements(&rho2), kana_density_elements(&rho), 64) == 1, "and the rest, to the bit");
+    var tall = cmat_new(3, 2);
+    refused(kana_bridge_operator_from_matrix(&back, tall, &err), KANA_ERR_DIMENSION_MISMATCH, "a 3 × 2");
+    assert(err.expected == 3 && err.got == 2, "... says 3 and 2");
+    refused(kana_bridge_density_from_matrix(&rho2, tall), KANA_ERR_DIMENSION_MISMATCH, "... nor a density matrix");
+    refused(kana_bridge_operator_from_matrix(&back, 0, &err), KANA_ERR_INVALID_PARAMETER, "a matrix hisab refused");
+    assert_streq(text_of(&err), "invalid parameter: no hisab ComplexMatrix: 0 is what hisab gives for one it refused",
+      "... says so");
+    refused(kana_bridge_density_from_matrix(&rho2, 0), KANA_ERR_INVALID_PARAMETER, "... nor a density matrix");
+    var square = cmat_new(2, 2);
+    cmat_set(square, 1, 0, cx_new(F64_NAN, 0.0));
+    refused(kana_bridge_operator_from_matrix(&back, square, &err), KANA_ERR_INVALID_PARAMETER, "a NaN");
+    assert_streq(text_of(&err), "invalid parameter: operator element (1, 0) is not finite", "... is named");
+    refused(kana_bridge_density_from_matrix(&rho2, square), KANA_ERR_INVALID_PARAMETER, "... nor in a density matrix");
+    same_operator(&back, &kept, 0.0, "and the outputs are as they were");
+    assert(memeq(kana_density_elements(&rho2), kana_density_elements(&rho), 64) == 1, "... both");
+    ok(kana_operator_identity(&op, 256), "the identity of 8 qubits");
+    ok(kana_bridge_operator_to_matrix(&m, &op), "is the most hisab holds");
+    ok(kana_bridge_operator_from_matrix(&back, m[0]), "... and back");
+    same_operator(&back, &op, 0.0, "the same");
+    assert(cmat_new(1, _KANA_BRIDGE_ENTRIES) != 0, "hisab holds 65536 entries");
+    assert_eq(cmat_new(1, _KANA_BRIDGE_ENTRIES + 1), 0, "... and no more: _KANA_BRIDGE_ENTRIES is its cap");
+    ok(kana_operator_identity(&op, 257), "of 257");
+    refused(kana_bridge_operator_to_matrix(&m, &op, &err), KANA_ERR_INVALID_PARAMETER, "is past it");
+    var says = "invalid parameter: failed to convert operator to ComplexMatrix: "
+        + "257 × 257 is more than hisab's 65536 entries";
+    assert_streq(text_of(&err), says, "... says so");
+    ok(kana_operator_identity(&op, 0), "of 0");
+    refused(kana_bridge_operator_to_matrix(&m, &op), KANA_ERR_INVALID_PARAMETER, "hisab has no 0 × 0");
+    kana_density_drop(&rho2);
+    refused(kana_bridge_density_to_matrix(&m, &rho2, &err), KANA_ERR_INVALID_PARAMETER, "... nor an empty one");
+    says = "invalid parameter: failed to convert density matrix: hisab has no matrix of dimension 0";
+    assert_streq(text_of(&err), says, "... says so");
+    kana_error_drop(&err);
+    kana_operator_drop(&op);
+    kana_operator_drop(&back);
+    kana_operator_drop(&kept);
+    kana_density_drop(&rho);
+    kana_density_drop(&rho2);
+    return 0;
+}
+
+# The Kronecker product, and kana's own tensor product, which has the same formula.
+# rust src/bridge.rs: test_kronecker_matches_kana
+fn kronecker() {
+    test_group("the Kronecker product");
+    var x: KanaOperator;
+    var id: KanaOperator;
+    var kana: KanaOperator;
+    var hisab: KanaOperator;
+    var err: KanaError;
+    kana_operator_init(&x);
+    kana_operator_init(&id);
+    kana_operator_init(&kana);
+    kana_operator_init(&hisab);
+    kana_error_init(&err);
+    ok(kana_operator_pauli_x(&x), "X");
+    ok(kana_operator_identity(&id, 2), "I");
+    ok(kana_operator_tensor_product(&kana, &x, &id), "X ⊗ I by kana");
+    ok(kana_bridge_kronecker(&hisab, &x, &id), "and by hisab");
+    same_operator(&hisab, &kana, 0.0, "are the same");
+    random_seed(13);
+    random_operator(&x, 3);
+    random_operator(&id, 4);
+    ok(kana_operator_tensor_product(&kana, &x, &id), "3 × 3 ⊗ 4 × 4 by kana");
+    ok(kana_bridge_kronecker(&hisab, &x, &id), "and by hisab");
+    same_operator(&hisab, &kana, 0.0, "are the same to the bit");
+    ok(kana_bridge_kronecker(&x, &x, &id), "in place");
+    same_operator(&x, &kana, 0.0, "the same");
+    ok(kana_operator_identity(&x, 16), "16 × 16");
+    ok(kana_bridge_kronecker(&hisab, &x, &x), "⊗ itself is the most hisab holds");
+    ok(kana_operator_identity(&kana, 256), "I of 256");
+    same_operator(&hisab, &kana, 0.0, "which it is");
+    ok(kana_operator_identity(&id, 17), "and 17 × 17");
+    refused(kana_bridge_kronecker(&hisab, &x, &id, &err), KANA_ERR_INVALID_PARAMETER, "is past it");
+    var says = "invalid parameter: kronecker failed: 272 × 272 is more than hisab's 65536 entries";
+    assert_streq(text_of(&err), says, "... says so");
+    same_operator(&hisab, &kana, 0.0, "and the output is as it was");
+    kana_error_drop(&err);
+    kana_operator_drop(&x);
+    kana_operator_drop(&id);
+    kana_operator_drop(&kana);
+    kana_operator_drop(&hisab);
+    return 0;
+}
+
+# The commutator and the anticommutator of the Paulis, and of operators that do not commute, against kana's products.
+# rust src/bridge.rs: test_commutator_pauli, test_anticommutator_pauli
+fn brackets() {
+    test_group("commutators");
+    var x: KanaOperator;
+    var y: KanaOperator;
+    var out: KanaOperator;
+    var ab: KanaOperator;
+    var ba: KanaOperator;
+    var err: KanaError;
+    kana_operator_init(&x);
+    kana_operator_init(&y);
+    kana_operator_init(&out);
+    kana_operator_init(&ab);
+    kana_operator_init(&ba);
+    kana_error_init(&err);
+    ok(kana_operator_pauli_x(&x), "X");
+    ok(kana_operator_pauli_y(&y), "Y");
+    ok(kana_bridge_commutator(&out, &x, &y), "[X, Y]");
+    assert_entry(kana_operator_elements(&out), 2, 0, 0, 0.0, 2.0, 0.0, "= 2iZ");
+    assert_entry(kana_operator_elements(&out), 2, 1, 1, 0.0, -2.0, 0.0, "... both");
+    assert_entry(kana_operator_elements(&out), 2, 0, 1, 0.0, 0.0, 0.0, "... and nothing else");
+    ok(kana_bridge_anticommutator(&out, &x, &x), "{X, X}");
+    assert_entry(kana_operator_elements(&out), 2, 0, 0, 2.0, 0.0, 0.0, "= 2I");
+    assert_entry(kana_operator_elements(&out), 2, 1, 1, 2.0, 0.0, 0.0, "... both");
+    assert_entry(kana_operator_elements(&out), 2, 1, 0, 0.0, 0.0, 0.0, "... and nothing else");
+    ok(kana_bridge_anticommutator(&out, &x, &y), "{X, Y}");
+    assert_entry(kana_operator_elements(&out), 2, 0, 0, 0.0, 0.0, 0.0, "= 0");
+    random_seed(17);
+    random_operator(&x, 6);
+    random_operator(&y, 6);
+    ok(kana_operator_multiply(&ab, &x, &y), "AB");
+    ok(kana_operator_multiply(&ba, &y, &x), "BA");
+    ok(kana_bridge_commutator(&out, &x, &y), "[A, B]");
+    var d: *f64 = floats(72);
+    var p: *f64 = kana_operator_elements(&ab);
+    var q: *f64 = kana_operator_elements(&ba);
+    var k = 0;
+    while (k < 72) {
+        d[k] = p[k] - q[k];
+        k = k + 1;
+    }
+    assert_near_all(kana_operator_elements(&out), d, 72, 0.000000000000002, "= AB − BA");
+    ok(kana_bridge_anticommutator(&out, &x, &y), "{A, B}");
+    k = 0;
+    while (k < 72) {
+        d[k] = p[k] + q[k];
+        k = k + 1;
+    }
+    assert_near_all(kana_operator_elements(&out), d, 72, 0.000000000000002, "= AB + BA");
+    ok(kana_bridge_commutator(&ab, &x, &y), "[A, B] again");
+    ok(kana_bridge_commutator(&x, &x, &y), "in place");
+    same_operator(&x, &ab, 0.0, "the same");
+    ok(kana_bridge_commutator(&out, &out, &out), "of itself");
+    assert_near_all(kana_operator_elements(&out), floats(72), 72, 0.0, "is 0");
+    ok(kana_operator_pauli_x(&x), "X");
+    ok(kana_operator_cnot(&y), "CNOT");
+    refused(kana_bridge_commutator(&out, &x, &y, &err), KANA_ERR_INVALID_PARAMETER, "[2 × 2, 4 × 4]");
+    assert_streq(text_of(&err),
+      "invalid parameter: commutator failed: invalid input: inner dimension mismatch: 2 vs 4", "... as 1.1.1 says it");
+    refused(kana_bridge_anticommutator(&out, &y, &x, &err), KANA_ERR_INVALID_PARAMETER, "{4 × 4, 2 × 2}");
+    var says = "invalid parameter: anticommutator failed: invalid input: inner dimension mismatch: 4 vs 2";
+    assert_streq(text_of(&err), says, "... as 1.1.1 says it");
+    assert_eq(kana_operator_dim(&out), 6, "and the output is as it was");
+    assert_near_all(kana_operator_elements(&out), floats(72), 72, 0.0, "... 0");
+    ok(kana_operator_identity(&x, 257), "of 257");
+    refused(kana_bridge_commutator(&out, &x, &x), KANA_ERR_INVALID_PARAMETER, "is past what hisab holds");
+    kana_error_drop(&err);
+    kana_operator_drop(&x);
+    kana_operator_drop(&y);
+    kana_operator_drop(&out);
+    kana_operator_drop(&ab);
+    kana_operator_drop(&ba);
+    return 0;
+}
+
+# The exponential: of 0, of a rotation's generator, of a diagonal, and of −iHt against kana's evolution.
+fn exponential() {
+    test_group("the exponential");
+    var a: KanaOperator;
+    var out: KanaOperator;
+    var want: KanaOperator;
+    var h: KanaHamiltonian;
+    var err: KanaError;
+    kana_operator_init(&a);
+    kana_operator_init(&out);
+    kana_operator_init(&want);
+    kana_hamiltonian_init(&h);
+    kana_error_init(&err);
+    var m: *f64 = floats(32);
+    ok(kana_operator_new(&a, 4, m, 16), "0 of 4 × 4");
+    ok(kana_bridge_matrix_exp(&out, &a), "e^0");
+    ok(kana_operator_identity(&want, 4), "I");
+    same_operator(&out, &want, 0.0, "is I");
+    var theta: f64 = 1.234;
+    m[3] = -0.5 * theta;                         # −iθX/2
+    m[5] = -0.5 * theta;
+    ok(kana_operator_new(&a, 2, m, 4), "−iθX/2");
+    ok(kana_bridge_matrix_exp(&out, &a), "its exponential");
+    ok(kana_operator_rx(&want, theta), "Rx(θ)");
+    same_operator(&out, &want, 0.000000000000001, "is Rx(θ)");
+    m[3] = 0.0;
+    m[5] = 0.0;
+    m[0] = 1.0;
+    m[6] = 2.0;
+    ok(kana_operator_new(&a, 2, m, 4), "diag(1, 2)");
+    ok(kana_bridge_matrix_exp(&out, &a), "its exponential, whose digits the truth gate holds");
+    assert_entry(kana_operator_elements(&out), 2, 0, 1, 0.0, 0.0, 0.0, "is diagonal");
+    assert_entry(kana_operator_elements(&out), 2, 1, 0, 0.0, 0.0, 0.0, "... both sides");
+    random_seed(19);
+    var n = 4;
+    var g: *f64 = floats(2 * n * n);
+    var k = 0;
+    while (k < n) {                              # a Hermitian H
+        var l = k;
+        while (l < n) {
+            var re: f64 = random();
+            var im: f64 = random();
+            if (l == k) { im = 0.0; }
+            g[2 * (k * n + l)] = re;
+            g[2 * (k * n + l) + 1] = im;
+            g[2 * (l * n + k)] = re;
+            g[2 * (l * n + k) + 1] = -im;
+            l = l + 1;
+        }
+        k = k + 1;
+    }
+    ok(kana_operator_new(&a, n, g, n * n), "H");
+    ok(kana_hamiltonian_new(&h, &a), "as a Hamiltonian");
+    var t: f64 = 2.5;
+    ok(kana_hamiltonian_evolution_operator(&want, &h, t), "e^(−iHt) by kana");
+    var mt: *f64 = floats(2 * n * n);
+    k = 0;
+    while (k < n * n) {                          # −iHt
+        mt[2 * k] = t * g[2 * k + 1];
+        mt[2 * k + 1] = -t * g[2 * k];
+        k = k + 1;
+    }
+    ok(kana_operator_new(&a, n, mt, n * n), "−iHt");
+    ok(kana_bridge_matrix_exp(&out, &a), "and by hisab");
+    same_operator(&out, &want, 0.00000000000001, "are near");
+    ok(kana_bridge_matrix_exp(&a, &a), "in place");
+    same_operator(&a, &out, 0.0, "the same");
+    var kept: KanaOperator;
+    kana_operator_init(&kept);
+    ok(kana_operator_clone(&kept, &out), "kept");
+    m[0] = 1000.0;
+    m[6] = 0.0;
+    ok(kana_operator_new(&a, 2, m, 4), "diag(1000, 0)");
+    refused(kana_bridge_matrix_exp(&out, &a, &err), KANA_ERR_INVALID_PARAMETER, "e^1000 is past the f64s");
+    assert_streq(text_of(&err), "invalid parameter: operator element (0, 0) is not finite", "... says so");
+    m[0] = 0.0;
+    m[1] = -3000000000000000.0;                  # −iZt for t = 3e15: ‖A‖_F is 4.24e15, below 2^52
+    m[7] = 3000000000000000.0;
+    ok(kana_operator_new(&a, 2, m, 4), "−iZt, t = 3e15");
+    ok(kana_bridge_matrix_exp(&want, &a), "is worked out");
+    m[1] = -4000000000000000.0;                  # 5.66e15, past it
+    m[7] = 4000000000000000.0;
+    ok(kana_operator_new(&a, 2, m, 4), "t = 4e15");
+    refused(kana_bridge_matrix_exp(&out, &a, &err), KANA_ERR_INVALID_PARAMETER, "is refused");
+    assert(has(text_of(&err), "matrix exponential failed: the Frobenius norm ") == 1, "... says so");
+    assert(has(text_of(&err), " is past 2^52, where the rounding of an entry leaves no digit of the result") == 1,
+      "... and why");
+    var big: f64 = 1.0;
+    var j = 0;
+    while (j < 30) {                             # some 1e300
+        big = 10000000000.0 * big;
+        j = j + 1;
+    }
+    m[1] = -1.0;
+    m[7] = big;
+    ok(kana_operator_new(&a, 2, m, 4), "an entry of 1e300");
+    refused(kana_bridge_matrix_exp(&out, &a, &err), KANA_ERR_INVALID_PARAMETER, "whose norm's square is past the f64s");
+    assert(has(text_of(&err), "the Frobenius norm inf is past 2^52") == 1, "... says so");
+    same_operator(&out, &kept, 0.0, "and the output is as it was");
+    ok(kana_operator_identity(&a, 257), "of 257");
+    refused(kana_bridge_matrix_exp(&out, &a), KANA_ERR_INVALID_PARAMETER, "is past what hisab holds");
+    kana_error_drop(&err);
+    kana_operator_drop(&a);
+    kana_operator_drop(&out);
+    kana_operator_drop(&kept);
+    kana_operator_drop(&want);
+    kana_hamiltonian_drop(&h);
+    return 0;
+}
+
+# hisab's memory: the caller's scope is used and kept, or one of kana's is given back; and refused allocations.
+fn memory() {
+    test_group("hisab's memory");
+    var a: KanaOperator;
+    var out: KanaOperator;
+    var s: KanaStateVector;
+    var rho: KanaDensityMatrix;
+    var b: KanaBuf;
+    kana_operator_init(&a);
+    kana_operator_init(&out);
+    kana_state_init(&s);
+    kana_density_init(&rho);
+    kana_buf_init(&b);
+    ok(kana_operator_hadamard(&a), "H");
+    ok(kana_state_zero(&s, 1), "|0⟩");
+    ok(kana_density_from_pure_state(&rho, kana_state_amplitudes(&s), 2), "|0⟩⟨0|");
+    assert_eq(hisab_alloc_scope_current(), 0, "no scope");
+    ok(kana_bridge_matrix_exp(&out, &a), "e^H");
+    assert_eq(hisab_alloc_scope_current(), 0, "... and none after");
+    ok(kana_bridge_kronecker(&out, &a, &a), "H ⊗ H");
+    ok(kana_bridge_commutator(&out, &a, &a), "[H, H]");
+    var mark = alloc_used();                     # each once already, so the freelist has the blocks kana uses
+    ok(kana_bridge_matrix_exp(&out, &a), "again");
+    ok(kana_bridge_kronecker(&out, &a, &a), "... all three");
+    ok(kana_bridge_commutator(&out, &a, &a), "... in turn");
+    assert_eq(alloc_used(), mark, "and hisab's work took nothing of the global heap");
+    var counted = test_allocator();
+    hisab_alloc_scope(counted);
+    ok(kana_bridge_matrix_exp(&out, &a), "under the caller's scope");
+    assert_gt(test_allocator_alloc_count(counted), 0, "which takes hisab's work");
+    hisab_alloc_scope(0);
+    var arena = arena_allocator_growable(4096);
+    hisab_alloc_scope(arena);
+    ok(kana_bridge_kronecker(&out, &a, &a), "under the caller's scope");
+    ok(kana_bridge_commutator(&out, &a, &a), "... twice");
+    assert_eq(hisab_alloc_scope_current(), arena, "which stands");
+    var none = fail_after_n_allocs(0);
+    hisab_alloc_scope(none);
+    var z: KanaComplex;
+    var h: i64[1];
+    h[0] = 77;
+    refused(kana_bridge_to_complex(&h, &z), KANA_ERR_OUT_OF_MEMORY, "a Complex hisab cannot allocate");
+    refused(kana_bridge_to_complex_vec(&h, &z, 1), KANA_ERR_OUT_OF_MEMORY, "... a vector");
+    refused(kana_bridge_state_to_complex(&h, &s), KANA_ERR_OUT_OF_MEMORY, "... a state's");
+    refused(kana_bridge_operator_to_matrix(&h, &a), KANA_ERR_OUT_OF_MEMORY, "... a matrix");
+    refused(kana_bridge_density_to_matrix(&h, &rho), KANA_ERR_OUT_OF_MEMORY, "... a density matrix's");
+    assert_eq(h[0], 77, "and none was given");
+    ok(kana_operator_identity(&out, 3), "I of 3");
+    refused(kana_bridge_kronecker(&out, &a, &a), KANA_ERR_OUT_OF_MEMORY, "a product it cannot work out");
+    refused(kana_bridge_matrix_exp(&out, &a), KANA_ERR_OUT_OF_MEMORY, "... an exponential");
+    refused(kana_bridge_commutator(&out, &a, &a), KANA_ERR_OUT_OF_MEMORY, "... a commutator");
+    refused(kana_bridge_anticommutator(&out, &a, &a), KANA_ERR_OUT_OF_MEMORY, "... an anticommutator");
+    assert_eq(kana_operator_dim(&out), 3, "and the output is as it was");
+    hisab_alloc_scope(0);
+    var starved: KanaOperator;
+    var starved_s: KanaStateVector;
+    var starved_b: KanaBuf;
+    kana_operator_init(&starved, fail_after_n_allocs(0));
+    kana_state_init(&starved_s, fail_after_n_allocs(0));
+    kana_buf_init(&starved_b, fail_after_n_allocs(0));
+    var m: i64[1];
+    ok(kana_bridge_operator_to_matrix(&m, &a), "a matrix");
+    ok(kana_bridge_state_to_complex(&h, &s), "a vector");
+    refused(kana_bridge_operator_from_matrix(&starved, m[0]), KANA_ERR_OUT_OF_MEMORY, "that kana cannot keep");
+    refused(kana_bridge_state_from_complex(&starved_s, h[0], 2), KANA_ERR_OUT_OF_MEMORY, "... a state");
+    refused(kana_bridge_from_complex_vec(&starved_b, h[0], 2), KANA_ERR_OUT_OF_MEMORY, "... a vector");
+    refused(kana_bridge_kronecker(&starved, &a, &a), KANA_ERR_OUT_OF_MEMORY, "... a product");
+    refused(kana_bridge_matrix_exp(&starved, &a), KANA_ERR_OUT_OF_MEMORY, "... an exponential");
+    var made = kana_operator_dim(&starved) + kana_state_num_qubits(&starved_s) + starved_b.len;
+    assert_eq(made, 0, "and nothing was made");
+    assert_eq(hisab_alloc_scope_current(), 0, "no scope is left");
+    kana_operator_drop(&a);
+    kana_operator_drop(&out);
+    kana_state_drop(&s);
+    kana_density_drop(&rho);
+    kana_buf_drop(&b);
+    return 0;
+}
+
+# Runs the suite. 1.1.1's test_is_unitary_hadamard and test_eigenvalues_pure_state wait for hisab, as
+# scripts/test_ledger.py says.
+fn main(): i64 {
+    var live = begin();
+    complex_numbers();
+    states();
+    matrices();
+    kronecker();
+    brackets();
+    exponential();
+    memory();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);
