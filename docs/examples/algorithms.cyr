@@ -1,0 +1,88 @@
+# algorithms.cyr — Deutsch and Jozsa, the quantum Fourier transform, Grover's search, and a variational ansatz.
+
+include "dist/kana.cyr"
+include "docs/examples/print.cyr"
+
+# The oracle of f(x) = x₀: it flips the output qubit when the first input is 1.
+fn first_bit(ctx, call: *KanaOracleCall): i64 {
+    return kana_circuit_cnot(call.circuit, load64(call.qubits), call.output);
+}
+
+# The oracle that seeks |11⟩: it changes its sign.
+fn seek_11(ctx, call: *KanaOracleCall): i64 {
+    return kana_circuit_cz(call.circuit, 0, 1);
+}
+
+# Runs `c` with its measurements, and prints the bits found.
+fn run(c: *KanaCircuit, name: cstring, err: *KanaError): i64 {
+    var s: KanaStateVector;
+    var results: KanaBuf;
+    kana_state_init(&s);
+    kana_buf_init(&results);
+    var rs: f64[2];
+    rs[0] = 0.5;
+    rs[1] = 0.5;
+    check(kana_circuit_execute_with_measurement(&s, &results, c, &rs, 2, err), err);
+    say(name);
+    var m: *KanaMeasurement = first_of(&results);
+    print_num(m.bit);
+    m = m + 1;
+    print_num(m.bit);
+    println("");
+    kana_buf_drop(&results);
+    return kana_state_drop(&s);
+}
+
+# The first of the measurements in `b`.
+fn first_of(b: *KanaBuf): *KanaMeasurement {
+    return b.ptr;
+}
+
+# Runs the example.
+fn main(): i64 {
+    alloc_init();
+    var err: KanaError;
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    kana_error_init(&err);
+    kana_circuit_init(&c);
+    kana_state_init(&s);
+
+    check(kana_circuit_deutsch_jozsa(&c, 2, 0, 0, &err), &err);
+    run(&c, "constant function: ", &err);
+    check(kana_circuit_deutsch_jozsa(&c, 2, &first_bit, 0, &err), &err);
+    run(&c, "balanced function: ", &err);
+
+    check(kana_circuit_qft(&c, 3, &err), &err);
+    check(kana_circuit_execute(&s, &c, &err), &err);
+    var there, p = kana_state_probability(&s, 5);
+    say_line("after the transform of |000>, P(101) = ", p);
+    check(kana_circuit_inverse_qft(&c, 3, &err), &err);
+    check(kana_circuit_execute_on(&s, &c, &s, &err), &err);
+    var back, q = kana_state_probability(&s, 0);
+    say_line("after its inverse, P(000) = ", q);
+
+    check(kana_circuit_grover(&c, 2, 1, &seek_11, 0, &err), &err);
+    run(&c, "Grover finds ", &err);
+
+    var angles: f64[4];
+    angles[0] = 0.5;
+    angles[1] = 0.3;
+    angles[2] = 0.7;
+    angles[3] = 0.1;
+    check(kana_circuit_vqe_ansatz(&c, 2, 1, &angles, 4, &err), &err);
+    check(kana_circuit_execute(&s, &c, &err), &err);
+    var best, most = kana_state_most_probable(&s);
+    say("the ansatz is most often ");
+    print_num(best >> 1);
+    print_num(best & 1);
+    say_line(", with P = ", most);
+
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    kana_error_drop(&err);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

@@ -1,0 +1,51 @@
+# builder.cyr — a circuit built through qubit handles, and what happens to a copy of one.
+
+include "dist/kana.cyr"
+include "docs/examples/print.cyr"
+
+# Runs the example.
+fn main(): i64 {
+    alloc_init();
+    var err: KanaError;
+    var b: KanaQuantumBuilder;
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    var text: KanaBuf;
+    var q0: i64[9];                              # three KanaQubits, one after another
+    var q1 = &q0 + sizeof(KanaQubit);
+    var q2 = q1 + sizeof(KanaQubit);
+    kana_error_init(&err);
+    kana_builder_init(&b);
+    kana_circuit_init(&c);
+    kana_state_init(&s);
+    kana_buf_init(&text);
+
+    check(kana_builder_new(&b, &q0, 3, &err), &err);
+    var copy: KanaQubit;
+    memcpy(&copy, &q0, sizeof(KanaQubit));
+    check(kana_builder_h(&b, &q0, &err), &err);
+    if (kana_builder_x(&b, &copy, &err) != KANA_ERR_NONE) {
+        say("a copy is refused: ");
+        if (kana_error_display(&err, &text) == KANA_ERR_NONE) { say_buf(&text); }
+    }
+    check(kana_builder_cx(&b, &q0, q1, &err), &err);
+    check(kana_builder_cx(&b, &q0, q2, &err), &err);
+    check(kana_builder_build(&c, &b, &q0, 3, &err), &err);
+    check(kana_circuit_display(&c, &text), &err);
+    say_buf(&text);
+    check(kana_circuit_execute(&s, &c, &err), &err);
+    var there, p = kana_state_probability(&s, 0);
+    var also, q = kana_state_probability(&s, 7);
+    say_line("P(000) = ", p);
+    say_line("P(111) = ", q);
+
+    kana_buf_drop(&text);
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    kana_builder_drop(&b);
+    kana_error_drop(&err);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

@@ -1,0 +1,641 @@
+# operator.tcyr — 1.1.1's tests of operator.rs: the gates, their algebra, ZYZ and KAK, and sparse operators.
+
+include "tests/library.cyr"
+
+const R = 0.7071067811865476;        # 1/√2
+const PI = 3.141592653589793;
+const PI_2 = 1.5707963267948966;
+const PI_4 = 0.7853981633974483;
+const PI_8 = 0.39269908169872414;
+
+# The most an entry may be off in what several products make.
+const CLOSE = 0.000000000000002;
+
+# Asserts that two operators are the same to within tol.
+fn same_operator(a: *KanaOperator, b: *KanaOperator, tol: f64, name): i64 {
+    assert_eq(kana_operator_dim(a), kana_operator_dim(b), name);
+    return assert_near_all(kana_operator_elements(a), kana_operator_elements(b), 2 * a.elements.len, tol, name);
+}
+
+# Asserts that `op` takes the basis state `from` of n qubits to the basis state `to` times the sign.
+fn takes(op: *KanaOperator, n, from, to, sign: f64, name): i64 {
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(_kana_state_basis(&s, n, from, 0), name);
+    ok(kana_operator_apply(&s, op, &s), name);
+    assert_amplitude(&s, to, sign, 0.0, 0.0, name);
+    return kana_state_drop(&s);
+}
+
+# What each gate does to the basis states.
+# rust src/operator.rs: test_identity, test_pauli_x_flip, test_hadamard_creates_superposition, test_pauli_z_phase
+# rust src/operator.rs: test_phase_s, test_phase_t, test_cnot_computational_basis, test_cz_gate, test_swap_gate
+# rust src/operator.rs: test_toffoli
+# rust src/operator.rs: test_toffoli_no_flip, test_fredkin, test_fredkin_no_swap, test_permutation_gates_unchanged
+fn gates() {
+    test_group("the gates");
+    var op: KanaOperator;
+    kana_operator_init(&op);
+    ok(kana_operator_identity(&op, 2), "I");
+    takes(&op, 1, 0, 0, 1.0, "I|0⟩ = |0⟩");
+    ok(kana_operator_pauli_x(&op), "X");
+    takes(&op, 1, 0, 1, 1.0, "X|0⟩ = |1⟩");
+    takes(&op, 1, 1, 0, 1.0, "X|1⟩ = |0⟩");
+    ok(kana_operator_pauli_y(&op), "Y");
+    assert_entry(kana_operator_elements(&op), 2, 1, 0, 0.0, 1.0, 0.0, "Y|0⟩ = i|1⟩");
+    assert_entry(kana_operator_elements(&op), 2, 0, 1, 0.0, -1.0, 0.0, "Y|1⟩ = -i|0⟩");
+    ok(kana_operator_pauli_z(&op), "Z");
+    takes(&op, 1, 1, 1, -1.0, "Z|1⟩ = -|1⟩");
+    ok(kana_operator_phase_s(&op), "S");
+    assert_entry(kana_operator_elements(&op), 2, 1, 1, 0.0, 1.0, 0.0, "S|1⟩ = i|1⟩");
+    ok(kana_operator_phase_t(&op), "T");
+    assert_entry(kana_operator_elements(&op), 2, 1, 1, R, R, 0.0, "T|1⟩ = e^(iπ/4)|1⟩");
+    ok(kana_operator_hadamard(&op), "H");
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(kana_state_zero(&s, 1), "|0⟩");
+    ok(kana_operator_apply(&s, &op, &s), "H|0⟩");
+    assert_amplitude(&s, 0, R, 0.0, 0.0, "= |+⟩");
+    assert_amplitude(&s, 1, R, 0.0, 0.0, "... both");
+    kana_state_drop(&s);
+    ok(kana_operator_cnot(&op), "CNOT");
+    takes(&op, 2, 0, 0, 1.0, "|00⟩ stays");
+    takes(&op, 2, 1, 1, 1.0, "|01⟩ stays");
+    takes(&op, 2, 2, 3, 1.0, "|10⟩ → |11⟩");
+    takes(&op, 2, 3, 2, 1.0, "|11⟩ → |10⟩");
+    ok(kana_operator_cz(&op), "CZ");
+    takes(&op, 2, 2, 2, 1.0, "|10⟩ stays");
+    takes(&op, 2, 3, 3, -1.0, "|11⟩ → -|11⟩");
+    ok(kana_operator_swap(&op), "SWAP");
+    takes(&op, 2, 1, 2, 1.0, "|01⟩ → |10⟩");
+    takes(&op, 2, 3, 3, 1.0, "|11⟩ stays");
+    ok(kana_operator_toffoli(&op), "Toffoli");
+    takes(&op, 3, 6, 7, 1.0, "|110⟩ → |111⟩");
+    takes(&op, 3, 7, 6, 1.0, "|111⟩ → |110⟩");
+    takes(&op, 3, 4, 4, 1.0, "|100⟩ stays");
+    ok(kana_operator_fredkin(&op), "Fredkin");
+    takes(&op, 3, 5, 6, 1.0, "|101⟩ → |110⟩");
+    takes(&op, 3, 2, 2, 1.0, "|010⟩ stays");
+    var z: KanaComplex;
+    assert(kana_operator_element(&z, &op, 8, 0) == 0 && kana_operator_element(&z, &op, 0, -1) == 0, "no entry outside");
+    assert(kana_operator_element(&z, &op, 5, 6) == 1 && z.re == 1.0, "and one inside");
+    kana_operator_drop(&op);
+    return 0;
+}
+
+# Rotations by π, and one against the product of the other two.
+# rust src/circuit.rs: test_rotation_gates
+# rust tests/integration.rs: test_rotation_gates_unitarity
+fn rotations() {
+    test_group("rotations");
+    var a: KanaOperator;
+    var b: KanaOperator;
+    var c: KanaOperator;
+    kana_operator_init(&a);
+    kana_operator_init(&b);
+    kana_operator_init(&c);
+    ok(kana_operator_rx(&a, PI), "Rx(π)");
+    assert_entry(kana_operator_elements(&a), 2, 1, 0, 0.0, -1.0, 0.0000000000000002, "= -iX");
+    ok(kana_operator_ry(&a, PI), "Ry(π)");
+    assert_entry(kana_operator_elements(&a), 2, 1, 0, 1.0, 0.0, 0.0000000000000002, "|0⟩ → |1⟩");
+    ok(kana_operator_rz(&a, PI), "Rz(π)");
+    assert_entry(kana_operator_elements(&a), 2, 0, 0, 0.0, -1.0, 0.0000000000000002, "= -iZ");
+    ok(kana_operator_phase(&a, PI_2), "the phase π/2");
+    ok(kana_operator_phase_s(&b), "S");
+    same_operator(&a, &b, 0.0000000000000001, "are the same");
+    # Rx(θ) = Rz(−π/2) Ry(θ) Rz(π/2).
+    ok(kana_operator_rz(&a, -PI_2), "Rz(-π/2)");
+    ok(kana_operator_ry(&b, 1.1), "Ry(1.1)");
+    ok(kana_operator_multiply(&a, &a, &b), "their product");
+    ok(kana_operator_rz(&b, PI_2), "Rz(π/2)");
+    ok(kana_operator_multiply(&a, &a, &b), "... and");
+    ok(kana_operator_rx(&c, 1.1), "Rx(1.1)");
+    same_operator(&a, &c, CLOSE, "Rz(-π/2) Ry(θ) Rz(π/2) = Rx(θ)");
+    ok(kana_operator_rx(&a, PI / 3.0), "Rx(π/3)");
+    ok(kana_operator_dagger(&b, &a), "its adjoint");
+    ok(kana_operator_multiply(&b, &b, &a), "U†U");
+    ok(kana_operator_identity(&c, 2), "I");
+    same_operator(&b, &c, CLOSE, "= I");
+    kana_operator_drop(&a);
+    kana_operator_drop(&b);
+    kana_operator_drop(&c);
+    return 0;
+}
+
+# X² = H² = CNOT² = Toffoli² = I, XY = iZ, H = H†, and products that cannot be.
+# rust src/operator.rs: test_pauli_x_involution, test_hadamard_involution, test_dagger, test_tensor_product
+# rust src/operator.rs: test_dimension_mismatch, test_cnot_involution, test_toffoli_involution, test_controlled_u
+# rust src/operator.rs: test_controlled_u_dimension_check
+# rust tests/integration.rs: test_operator_preserves_norm, test_pauli_algebra, test_tensor_product_state_and_operator
+fn algebra() {
+    test_group("algebra");
+    var a: KanaOperator;
+    var b: KanaOperator;
+    var id: KanaOperator;
+    kana_operator_init(&a);
+    kana_operator_init(&b);
+    kana_operator_init(&id);
+    var k = 0;
+    while (k < 4) {
+        if (k == 0) { ok(kana_operator_pauli_x(&a), "X"); }
+        if (k == 1) { ok(kana_operator_hadamard(&a), "H"); }
+        if (k == 2) { ok(kana_operator_cnot(&a), "CNOT"); }
+        if (k == 3) { ok(kana_operator_toffoli(&a), "Toffoli"); }
+        ok(kana_operator_dagger(&b, &a), "its adjoint");
+        same_operator(&a, &b, 0.0, "is itself");
+        ok(kana_operator_multiply(&b, &a, &a), "its square");
+        ok(kana_operator_identity(&id, kana_operator_dim(&a)), "I");
+        same_operator(&b, &id, 0.0000000000000003, "is I");
+        k = k + 1;
+    }
+    ok(kana_operator_pauli_x(&a), "X");
+    ok(kana_operator_pauli_y(&b), "Y");
+    ok(kana_operator_multiply(&a, &a, &b), "X Y");
+    assert_entry(kana_operator_elements(&a), 2, 0, 0, 0.0, 1.0, 0.0, "= iZ");
+    assert_entry(kana_operator_elements(&a), 2, 1, 1, 0.0, -1.0, 0.0, "... both");
+    ok(kana_operator_pauli_x(&a), "X");
+    ok(kana_operator_identity(&id, 2), "I");
+    ok(kana_operator_tensor_product(&b, &a, &id), "X ⊗ I");
+    assert_eq(kana_operator_dim(&b), 4, "is 4 × 4");
+    takes(&b, 2, 1, 3, 1.0, "|01⟩ → |11⟩");
+    ok(kana_operator_pauli_z(&a), "Z");
+    ok(kana_operator_controlled(&a, &a), "controlled, in place");
+    ok(kana_operator_cz(&b), "CZ");
+    same_operator(&a, &b, 0.0, "is CZ");
+    refused(kana_operator_controlled(&a, &b), KANA_ERR_DIMENSION_MISMATCH, "a controlled CZ");
+    refused(kana_operator_multiply(&a, &b, &id), KANA_ERR_DIMENSION_MISMATCH, "4 × 4 times 2 × 2");
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(kana_state_zero(&s, 2), "|00⟩");
+    refused(kana_operator_apply(&s, &id, &s), KANA_ERR_DIMENSION_MISMATCH, "2 × 2 on two qubits");
+    var m: *f64 = floats(32);
+    m[0] = 0.5;
+    ok(kana_operator_new(&a, 4, m, 16), "|00⟩⟨00|/2");
+    var err: KanaError;
+    kana_error_init(&err);
+    refused(kana_operator_apply(&s, &a, &s, &err), KANA_ERR_NOT_UNITARY, "shortens a state");
+    assert_streq(text_of(&err), "operator not unitary: U†U deviation = 0.5", "... by a half");
+    kana_error_drop(&err);
+    kana_state_drop(&s);
+    kana_operator_drop(&a);
+    kana_operator_drop(&b);
+    kana_operator_drop(&id);
+    return 0;
+}
+
+# What kana_operator_new takes and refuses, and how much of an operator is 0.
+# rust src/operator.rs: test_new_validates, test_sparsity
+fn checked() {
+    test_group("what is an operator");
+    var op: KanaOperator;
+    var err: KanaError;
+    kana_operator_init(&op);
+    kana_error_init(&err);
+    var m: *f64 = floats(8);
+    m[5] = F64_NAN;
+    refused(kana_operator_new(&op, 2, m, 4, &err), KANA_ERR_INVALID_PARAMETER, "a NaN");
+    assert_streq(text_of(&err), "invalid parameter: operator element (1, 0) is not finite", "... is named");
+    refused(kana_operator_new(&op, 2, m, 3, &err), KANA_ERR_DIMENSION_MISMATCH, "three elements");
+    assert(err.expected == 4 && err.got == 3, "... of four");
+    refused(kana_operator_new(&op, 0, m, 0), KANA_ERR_INVALID_PARAMETER, "no dimension");
+    refused(kana_operator_new(&op, -2, m, 4), KANA_ERR_INVALID_PARAMETER, "a negative one");
+    refused(kana_operator_new(&op, 1 << 33, m, 0, &err), KANA_ERR_INVALID_PARAMETER, "2^33");
+    assert_streq(text_of(&err), "invalid parameter: operator dimension 8589934592 overflows", "... is too large");
+    refused(kana_operator_identity(&op, -1), KANA_ERR_INVALID_PARAMETER, "the identity of -1");
+    refused(kana_operator_identity(&op, 1 << 40), KANA_ERR_INVALID_PARAMETER, "... and of 2^40");
+    ok(kana_operator_identity(&op, 0), "the identity of 0");
+    assert_same(kana_operator_sparsity(&op), 0.0, "... has nothing that is 0");
+    ok(kana_operator_identity(&op, 4), "of 4");
+    assert_same(kana_operator_sparsity(&op), 0.75, "three quarters");
+    ok(kana_operator_toffoli(&op), "a Toffoli");
+    assert_same(kana_operator_sparsity(&op), 0.875, "seven eighths");
+    kana_error_drop(&err);
+    kana_operator_drop(&op);
+    return 0;
+}
+
+# Asserts that the angles of `u` are in range and give it back.
+fn zyz_returns(u: *KanaOperator, tol: f64, name): i64 {
+    var a: KanaZyz;
+    var back: KanaOperator;
+    kana_operator_init(&back);
+    ok(kana_operator_zyz_decomposition(&a, u), name);
+    assert(a.global_phase > -PI_2 && a.global_phase <= PI_2, "α in (-π/2, π/2]");
+    assert(a.gamma >= 0.0 && a.gamma <= PI, "γ in [0, π]");
+    ok(kana_operator_from_zyz(&back, a.global_phase, a.beta, a.gamma, a.delta), "made again");
+    same_operator(&back, u, tol, name);
+    return kana_operator_drop(&back);
+}
+
+# Every unitary comes back from its angles, its phase too.
+# rust src/operator.rs: test_zyz_roundtrip_hadamard, test_zyz_roundtrip_rx, test_zyz_identity, test_zyz_rejects_non_2x2
+# rust src/operator.rs: test_zyz_roundtrip_global_phase_branch, test_zyz_roundtrip_random_and_special
+# rust src/operator.rs: test_zyz_global_phase_range, test_zyz_rejects_non_unitary
+# rust src/operator.rs: test_from_zyz_matches_rotation_product
+fn zyz() {
+    test_group("ZYZ");
+    var u: KanaOperator;
+    var v: KanaOperator;
+    var a: KanaZyz;
+    kana_operator_init(&u);
+    kana_operator_init(&v);
+    kana_operator_hadamard(&u);
+    zyz_returns(&u, CLOSE, "H");
+    kana_operator_rx(&u, 1.23);
+    zyz_returns(&u, CLOSE, "Rx(1.23)");
+    kana_operator_pauli_x(&u);
+    zyz_returns(&u, CLOSE, "X");
+    kana_operator_pauli_y(&u);
+    zyz_returns(&u, CLOSE, "Y");
+    kana_operator_pauli_z(&u);
+    zyz_returns(&u, CLOSE, "Z");
+    kana_operator_phase_s(&u);
+    zyz_returns(&u, CLOSE, "S");
+    kana_operator_phase_t(&u);
+    kana_operator_dagger(&u, &u);
+    zyz_returns(&u, CLOSE, "T†");
+    kana_operator_rx(&u, PI);
+    zyz_returns(&u, CLOSE, "Rx(π)");
+    kana_operator_ry(&u, -PI);
+    zyz_returns(&u, CLOSE, "Ry(-π)");
+    kana_operator_identity(&u, 2);
+    zyz_returns(&u, CLOSE, "I");
+    ok(kana_operator_zyz_decomposition(&a, &u), "I");
+    assert_same(a.gamma, 0.0, "turns by nothing");
+    var m: *f64 = floats(8);
+    var s, c = _kana_sin_cos(0.9 * PI);
+    m[0] = c;
+    m[1] = s;
+    m[6] = c;
+    m[7] = s;
+    ok(kana_operator_new(&u, 2, m, 4), "e^(0.9πi) I");
+    zyz_returns(&u, CLOSE, "... and not its negative");
+    memset(m, 0, 64);
+    m[0] = 1.0;
+    m[6] = -1.0;
+    m[7] = -0.0;
+    ok(kana_operator_new(&u, 2, m, 4), "diag(1, -1 - 0i)");
+    zyz_returns(&u, CLOSE, "... with α just inside its range");
+    random_seed(1);
+    var k = 0;
+    while (k < 300) {
+        random_unitary(&u);
+        zyz_returns(&u, CLOSE, "a pseudo-random one");
+        k = k + 1;
+    }
+    # The angles mean what they say: e^(iα) Rz(β) Ry(γ) Rz(δ).
+    k = 0;
+    while (k < 50) {
+        var alpha: f64 = random();
+        var beta: f64 = 6.0 * random();
+        var gamma: f64 = 3.0 * random();
+        var delta: f64 = random();
+        ok(kana_operator_rz(&u, beta), "Rz(β)");
+        ok(kana_operator_ry(&v, gamma), "Ry(γ)");
+        ok(kana_operator_multiply(&u, &u, &v), "Rz(β) Ry(γ)");
+        ok(kana_operator_rz(&v, delta), "Rz(δ)");
+        ok(kana_operator_multiply(&u, &u, &v), "Rz(β) Ry(γ) Rz(δ)");
+        var sa, ca = _kana_sin_cos(alpha);
+        var p: *f64 = kana_operator_elements(&u);
+        var i = 0;
+        while (i < 8) {
+            var re: f64 = p[i] * ca - p[i + 1] * sa;
+            p[i + 1] = p[i] * sa + p[i + 1] * ca;
+            p[i] = re;
+            i = i + 2;
+        }
+        ok(kana_operator_from_zyz(&v, alpha, beta, gamma, delta), "made from its angles");
+        same_operator(&v, &u, CLOSE, "is the product");
+        k = k + 1;
+    }
+    ok(kana_operator_identity(&u, 4), "a 4 × 4");
+    refused(kana_operator_zyz_decomposition(&a, &u), KANA_ERR_DIMENSION_MISMATCH, "has no such angles");
+    m[2] = 1.0;
+    ok(kana_operator_new(&u, 2, m, 4), "a matrix that is not unitary");
+    refused(kana_operator_zyz_decomposition(&a, &u), KANA_ERR_NOT_UNITARY, "has none either");
+    kana_operator_drop(&u);
+    kana_operator_drop(&v);
+    return 0;
+}
+
+# Makes `out` the gate exp(i(x XX + y YY + z ZZ)), each of whose terms is cos c I + i sin c P ⊗ P.
+fn canonical_gate(out: *KanaOperator, x: f64, y: f64, z: f64): i64 {
+    var p: KanaOperator;
+    var c: f64[3];
+    c[0] = x;
+    c[1] = y;
+    c[2] = z;
+    kana_operator_init(&p);
+    ok(kana_operator_identity(out, 4), "I");
+    var k = 0;
+    while (k < 3) {
+        if (k == 0) { kana_operator_pauli_x(&p); }
+        if (k == 1) { kana_operator_pauli_y(&p); }
+        if (k == 2) { kana_operator_pauli_z(&p); }
+        ok(kana_operator_tensor_product(&p, &p, &p), "P ⊗ P");
+        var sn, cs = _kana_sin_cos(c[k]);
+        var m: *f64 = kana_operator_elements(&p);
+        var i = 0;
+        while (i < 16) {
+            var re: f64 = m[2 * i];
+            m[2 * i] = -sn * m[2 * i + 1];
+            m[2 * i + 1] = sn * re;
+            if (i % 5 == 0) { m[2 * i] = m[2 * i] + cs; }
+            i = i + 1;
+        }
+        ok(kana_operator_multiply(out, out, &p), "one term more");
+        k = k + 1;
+    }
+    return kana_operator_drop(&p);
+}
+
+# Asserts the interaction of `u`, and how many CNOTs it takes unless `cnots` is -1.
+fn assert_kak(u: *KanaOperator, x: f64, y: f64, z: f64, cnots, name): i64 {
+    var k: KanaKak;
+    ok(kana_operator_kak_decomposition(&k, u), name);
+    assert_near(k.x, x, 0.00000000000001, name);
+    assert_near(k.y, y, 0.00000000000001, name);
+    assert_near(k.z, z, 0.00000000000001, name);
+    if (cnots < 0) { return 0; }
+    return assert_eq(k.cnot_count, cnots, name);
+}
+
+# Gates whose place in the Weyl chamber is known.
+# rust src/operator.rs: test_kak_identity, test_kak_cnot, test_kak_rejects_non_4x4, test_kak_known_gates
+# rust src/operator.rs: test_kak_rejects_non_unitary
+fn kak_known() {
+    test_group("KAK of known gates");
+    var u: KanaOperator;
+    var v: KanaOperator;
+    var w: KanaOperator;
+    var k: KanaKak;
+    kana_operator_init(&u);
+    kana_operator_init(&v);
+    kana_operator_init(&w);
+    kana_operator_identity(&u, 4);
+    assert_kak(&u, 0.0, 0.0, 0.0, 0, "I");
+    kana_operator_hadamard(&u);
+    refused(kana_operator_kak_decomposition(&k, &u), KANA_ERR_DIMENSION_MISMATCH, "a gate on one qubit");
+    kana_operator_phase_s(&v);
+    kana_operator_tensor_product(&u, &u, &v);
+    assert_kak(&u, 0.0, 0.0, 0.0, 0, "H ⊗ S");
+    kana_operator_cnot(&u);
+    assert_kak(&u, PI_4, 0.0, 0.0, 1, "CNOT");
+    kana_operator_cz(&v);
+    assert_kak(&v, PI_4, 0.0, 0.0, 1, "CZ");
+    kana_operator_swap(&w);
+    assert_kak(&w, PI_4, PI_4, PI_4, 3, "SWAP");
+    kana_operator_multiply(&v, &w, &u);
+    kana_operator_multiply(&v, &v, &w);
+    assert_kak(&v, PI_4, 0.0, 0.0, 1, "a CNOT the other way round");
+    kana_operator_multiply(&v, &u, &v);
+    assert_kak(&v, PI_4, PI_4, 0.0, 2, "both CNOTs");
+    var m: *f64 = floats(32);
+    m[0] = 1.0;
+    m[13] = 1.0;
+    m[19] = 1.0;
+    m[30] = 1.0;
+    ok(kana_operator_new(&u, 4, m, 16), "an iSWAP");
+    assert_kak(&u, PI_4, PI_4, 0.0, 2, "iSWAP");
+    ok(_kana_operator_controlled_phase(&u, PI_2, 0), "a controlled S");
+    assert_kak(&u, PI_8, 0.0, 0.0, 2, "controlled S");
+    canonical_gate(&u, PI_8, PI_8, PI_8);
+    assert_kak(&u, PI_8, PI_8, PI_8, 3, "√SWAP");
+    var i = 0;
+    while (i < 16) { m[2 * i] = 0.5; m[2 * i + 1] = 0.0; i = i + 1; }
+    ok(kana_operator_new(&u, 4, m, 16), "all halves");
+    refused(kana_operator_kak_decomposition(&k, &u), KANA_ERR_NOT_UNITARY, "is not unitary");
+    kana_operator_drop(&u);
+    kana_operator_drop(&v);
+    kana_operator_drop(&w);
+    return 0;
+}
+
+# The interaction is the same whatever gates on one qubit stand before and after it.
+# rust src/operator.rs: test_kak_recovers_coordinates_under_random_locals
+fn kak_hidden() {
+    test_group("KAK under pseudo-random gates on one qubit");
+    var c: f64[24];
+    memset(&c, 0, 192);
+    c[0] = 0.6; c[1] = 0.3; c[2] = 0.1;
+    c[3] = 0.7; c[4] = 0.2; c[5] = -0.15;
+    c[6] = 0.5; c[7] = 0.5; c[8] = 0.5;
+    c[9] = PI_4; c[10] = 0.4; c[11] = 0.2;
+    c[12] = PI_4; c[13] = 0.4;
+    c[15] = 0.3;
+    c[18] = 0.25; c[19] = 0.25; c[20] = -0.25;
+    var u: KanaOperator;
+    var a: KanaOperator;
+    var b: KanaOperator;
+    kana_operator_init(&u);
+    kana_operator_init(&a);
+    kana_operator_init(&b);
+    random_seed(99);
+    var k = 0;
+    while (k < 80) {
+        var at = 3 * (k / 10);
+        canonical_gate(&u, c[at], c[at + 1], c[at + 2]);
+        random_unitary(&a);
+        random_unitary(&b);
+        kana_operator_tensor_product(&a, &a, &b);
+        kana_operator_multiply(&u, &a, &u);
+        random_unitary(&a);
+        random_unitary(&b);
+        kana_operator_tensor_product(&a, &a, &b);
+        kana_operator_multiply(&u, &u, &a);
+        assert_kak(&u, c[at], c[at + 1], c[at + 2], -1, "found again");
+        k = k + 1;
+    }
+    kana_operator_drop(&u);
+    kana_operator_drop(&a);
+    kana_operator_drop(&b);
+    return 0;
+}
+
+# Which 4 × 4 operators are a product of two 2 × 2.
+fn product_form() {
+    test_group("the form of a product");
+    var a: KanaOperator;
+    var b: KanaOperator;
+    kana_operator_init(&a);
+    kana_operator_init(&b);
+    random_seed(17);
+    var k = 0;
+    while (k < 20) {
+        random_unitary(&a);
+        random_unitary(&b);
+        kana_operator_tensor_product(&a, &a, &b);
+        assert_eq(kana_operator_is_tensor_product_form(&a), 1, "A ⊗ B");
+        k = k + 1;
+    }
+    kana_operator_pauli_x(&a);
+    kana_operator_pauli_z(&b);
+    kana_operator_tensor_product(&a, &a, &b);
+    assert_eq(kana_operator_is_tensor_product_form(&a), 1, "X ⊗ Z, whose first block is 0");
+    kana_operator_cnot(&a);
+    assert_eq(kana_operator_is_tensor_product_form(&a), 0, "a CNOT is none");
+    kana_operator_swap(&a);
+    assert_eq(kana_operator_is_tensor_product_form(&a), 0, "nor a SWAP");
+    assert_eq(kana_operator_is_tensor_product_form(&b), 0, "nor any 2 × 2");
+    ok(kana_operator_new(&a, 4, floats(32), 16), "0");
+    assert_eq(kana_operator_is_tensor_product_form(&a), 1, "0 is one");
+    kana_operator_drop(&a);
+    kana_operator_drop(&b);
+    return 0;
+}
+
+# Sparse operators against dense ones.
+# rust src/operator.rs: test_sparse_roundtrip, test_sparse_nnz, test_sparse_apply_matches_dense
+# rust src/operator.rs: test_sparse_tensor_product
+# rust src/operator.rs: test_sparse_duplicates_are_summed_consistently, test_sparse_multiply_matches_dense
+fn sparse() {
+    test_group("sparse operators");
+    var d: KanaOperator;
+    var back: KanaOperator;
+    var p: KanaSparseOperator;
+    var q: KanaSparseOperator;
+    kana_operator_init(&d);
+    kana_operator_init(&back);
+    kana_sparse_init(&p);
+    kana_sparse_init(&q);
+    ok(kana_operator_hadamard(&d), "H");
+    ok(kana_operator_to_sparse(&p, &d), "sparse");
+    ok(kana_sparse_to_dense(&back, &p), "... and dense again");
+    same_operator(&back, &d, 0.0, "is H");
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    kana_state_init(&s);
+    kana_state_init(&t);
+    ok(kana_state_zero(&s, 1), "|0⟩");
+    ok(kana_sparse_apply(&t, &p, &s), "H|0⟩");
+    assert_amplitude(&t, 1, R, 0.0, 0.0, "= |+⟩");
+    ok(kana_operator_cnot(&d), "a CNOT");
+    ok(kana_sparse_from_dense(&p, &d), "sparse");
+    assert(kana_sparse_nnz(&p) == 4 && kana_sparse_dim(&p) == 4, "has four entries");
+    refused(kana_sparse_apply(&t, &p, &s), KANA_ERR_DIMENSION_MISMATCH, "on one qubit");
+    ok(kana_operator_pauli_x(&d), "X");
+    ok(kana_operator_to_sparse(&p, &d), "sparse");
+    ok(kana_operator_identity(&d, 2), "I");
+    ok(kana_operator_to_sparse(&q, &d), "sparse");
+    ok(kana_sparse_tensor_product(&p, &p, &q), "X ⊗ I");
+    assert(kana_sparse_nnz(&p) == 4 && kana_sparse_dim(&p) == 4, "has four entries");
+    # Two entries for one place are summed, by each function alike.
+    var e: KanaSparseEntry[3];
+    memset(&e, 0, 96);
+    var x: *f64 = _kana_f64s(&e);
+    x[2] = 0.5;
+    x[6] = 0.5;
+    store64(&e + 64, 1);
+    store64(&e + 72, 1);
+    x[10] = 1.0;
+    ok(kana_sparse_new(&p, 2, &e, 3), "1/2 + 1/2 and 1");
+    ok(kana_sparse_to_dense(&d, &p), "dense");
+    ok(kana_operator_identity(&back, 2), "I");
+    same_operator(&d, &back, 0.0, "is I");
+    ok(kana_state_plus(&s), "|+⟩");
+    ok(kana_sparse_apply(&t, &p, &s), "applied");
+    assert_amplitude(&t, 0, R, 0.0, 0.0, "... too");
+    var err: KanaError;
+    kana_error_init(&err);
+    x[2] = F64_NAN;
+    refused(kana_sparse_new(&p, 2, &e, 3, &err), KANA_ERR_INVALID_PARAMETER, "a NaN");
+    assert_streq(text_of(&err), "invalid parameter: entry (0, 0) is not finite", "... is named");
+    x[2] = 0.5;
+    refused(kana_sparse_new(&p, 1, &e, 3, &err), KANA_ERR_INVALID_PARAMETER, "an entry outside");
+    assert_streq(text_of(&err), "invalid parameter: entry (1, 1) out of bounds for dim 1", "... is named");
+    refused(kana_sparse_new(&p, 0, &e, 0), KANA_ERR_INVALID_PARAMETER, "no dimension");
+    refused(kana_sparse_new(&p, 2, &e, -1), KANA_ERR_INVALID_PARAMETER, "fewer entries than none");
+    # An absurd dimension is an error and no crash.
+    ok(kana_sparse_new(&p, 0x7FFFFFFFFFFFFFFF, &e, 0), "the largest dimension, empty");
+    refused(kana_sparse_multiply(&q, &p, &p), KANA_ERR_OUT_OF_MEMORY, "has no room for its square");
+    refused(kana_sparse_tensor_product(&q, &p, &p), KANA_ERR_INVALID_PARAMETER, "nor for its product");
+    refused(kana_sparse_to_dense(&d, &p), KANA_ERR_INVALID_PARAMETER, "nor to be dense");
+    kana_error_drop(&err);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+
+    # Products of four 8 × 8 operators, two by two.
+    var ops: KanaOperator[4];
+    var one: *KanaOperator = &ops;
+    var k = 0;
+    while (k < 4) { kana_operator_init(one + k); k = k + 1; }
+    random_seed(5);
+    kana_operator_toffoli(one);
+    kana_operator_fredkin(one + 1);
+    kana_operator_hadamard(&d);
+    kana_operator_cnot(&back);
+    kana_operator_tensor_product(&d, &d, &back);
+    kana_operator_multiply(one + 2, &d, one);
+    random_unitary(&d);
+    kana_operator_identity(&back, 2);
+    kana_operator_tensor_product(&d, &d, &back);
+    random_unitary(&back);
+    kana_operator_tensor_product(one + 3, &d, &back);
+    k = 0;
+    while (k < 16) {
+        ok(kana_operator_multiply(&d, one + k / 4, one + (k & 3)), "dense");
+        ok(kana_operator_to_sparse(&p, one + k / 4), "the one sparse");
+        ok(kana_operator_to_sparse(&q, one + (k & 3)), "... and the other");
+        ok(kana_sparse_multiply(&p, &p, &q), "their product");
+        ok(kana_sparse_to_dense(&back, &p), "dense");
+        same_operator(&back, &d, 0.000000000000001, "is the same");
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 4) { kana_operator_drop(one + k); k = k + 1; }
+    kana_operator_hadamard(&d);
+    kana_operator_to_sparse(&q, &d);
+    refused(kana_sparse_multiply(&p, &p, &q), KANA_ERR_DIMENSION_MISMATCH, "8 × 8 times 2 × 2");
+    kana_operator_drop(&d);
+    kana_operator_drop(&back);
+    kana_sparse_drop(&p);
+    kana_sparse_drop(&q);
+    return 0;
+}
+
+# A refused allocation leaves the output as it was.
+fn starved() {
+    test_group("no memory");
+    var a: KanaOperator;
+    var out: KanaOperator;
+    var p: KanaSparseOperator;
+    var none: KanaSparseOperator;
+    kana_operator_init(&a);
+    kana_sparse_init(&p);
+    kana_operator_init(&out, fail_after_n_allocs(0));
+    kana_sparse_init(&none, fail_after_n_allocs(0));
+    ok(kana_operator_cnot(&a), "a CNOT");
+    ok(kana_operator_to_sparse(&p, &a), "sparse");
+    refused(kana_operator_hadamard(&out), KANA_ERR_OUT_OF_MEMORY, "H");
+    refused(kana_operator_identity(&out, 2), KANA_ERR_OUT_OF_MEMORY, "I");
+    refused(kana_operator_multiply(&out, &a, &a), KANA_ERR_OUT_OF_MEMORY, "a product");
+    refused(kana_operator_dagger(&out, &a), KANA_ERR_OUT_OF_MEMORY, "an adjoint");
+    refused(kana_operator_tensor_product(&out, &a, &a), KANA_ERR_OUT_OF_MEMORY, "a tensor product");
+    refused(kana_sparse_to_dense(&out, &p), KANA_ERR_OUT_OF_MEMORY, "a dense form");
+    refused(kana_operator_to_sparse(&none, &a), KANA_ERR_OUT_OF_MEMORY, "a sparse one");
+    refused(kana_sparse_multiply(&none, &p, &p), KANA_ERR_OUT_OF_MEMORY, "a sparse product");
+    refused(kana_sparse_tensor_product(&none, &p, &p), KANA_ERR_OUT_OF_MEMORY, "... of the other kind");
+    assert_eq(out.dim + none.dim, 0, "and nothing was made");
+    kana_operator_drop(&a);
+    kana_sparse_drop(&p);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    gates();
+    rotations();
+    algebra();
+    checked();
+    zyz();
+    kak_known();
+    kak_hidden();
+    product_form();
+    sparse();
+    starved();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

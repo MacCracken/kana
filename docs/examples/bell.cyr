@@ -1,0 +1,57 @@
+# bell.cyr — a Bell pair: a circuit, its state, how entangled it is, and what measuring half of it does to the rest.
+
+include "dist/kana.cyr"
+include "docs/examples/print.cyr"
+
+# Runs the example.
+fn main(): i64 {
+    alloc_init();
+    var err: KanaError;
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    var text: KanaBuf;
+    kana_error_init(&err);
+    kana_circuit_init(&c, 2);
+    kana_state_init(&s);
+    kana_buf_init(&text);
+
+    check(kana_circuit_hadamard(&c, 0, &err), &err);
+    check(kana_circuit_cnot(&c, 0, 1, &err), &err);
+    check(kana_circuit_display(&c, &text), &err);
+    say_buf(&text);
+    check(kana_circuit_execute(&s, &c, &err), &err);
+    var i = 0;
+    while (i < 4) {
+        var there, p = kana_state_probability(&s, i);
+        say("P(");
+        print_num(i >> 1);
+        print_num(i & 1);
+        say_line(") = ", p);
+        i = i + 1;
+    }
+    say_line("concurrence: ", kana_concurrence_pure(kana_state_amplitudes(&s), 4));
+    var rank: i64[1];
+    check(kana_schmidt_rank(&rank, kana_state_amplitudes(&s), 4, 2, 2, &err), &err);
+    say("Schmidt rank: ");
+    print_num(rank[0]);
+    println("");
+
+    # One qubit is measured, and the other is then certain.
+    var bit: i64[1];
+    check(kana_state_measure_qubit(&bit, &s, &s, 0, 0.7, &err), &err);
+    say("measured ");
+    print_num(bit[0]);
+    var found, p11 = kana_state_probability(&s, 3);
+    say_line(", and P(11) is now ", p11);
+    check(kana_circuit_to_qasm(&c, &text, &err), &err);
+    say_buf(&text);
+
+    kana_buf_drop(&text);
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    kana_error_drop(&err);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

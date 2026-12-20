@@ -1,0 +1,559 @@
+# dynamics.cyr — time evolution: Schrödinger's equation for a closed system, and Lindblad's for an open one.
+# spec: dynamics.rs
+#
+# d|ψ⟩/dt = −iH|ψ⟩, and dρ/dt = −i[H, ρ] + Σ γₖ (Lₖ ρ Lₖ† − ½{Lₖ†Lₖ, ρ}). The `out` records are state.cyr's.
+
+# One way in which an open system loses to its surroundings: a collapse operator and its rate γ. It owns the operator.
+struct KanaDissipator { rate: f64; op: KanaOperator; }
+
+# A Hamiltonian, and the dissipators of an open system. It owns them all: call kana_hamiltonian_init on a new one
+# before anything else, and kana_hamiltonian_drop when done with it. The dissipators' dimensions and rates are checked
+# when they are used, not before.
+struct KanaHamiltonian {
+    op: KanaOperator;
+    dissipators: KanaBuf;      # KanaDissipators
+}
+
+# Makes `h` a new Hamiltonian with no operator, its memory to come from the Allocator `owner` (0: the freelist).
+fn kana_hamiltonian_init(h: *KanaHamiltonian, owner = 0): i64 {
+    kana_operator_init(_kana_hamiltonian_op(h), owner);
+    return kana_buf_init(_kana_hamiltonian_dissipators(h), owner);
+}
+
+# Frees what `h` holds and leaves it with nothing, with the same owner.
+fn kana_hamiltonian_drop(h: *KanaHamiltonian): i64 {
+    var k = 0;
+    while (k < h.dissipators.len) {
+        kana_operator_drop(_kana_dissipator_op(_kana_dissipator_at(h, k)));
+        k = k + 1;
+    }
+    kana_operator_drop(_kana_hamiltonian_op(h));
+    return kana_buf_drop(_kana_hamiltonian_dissipators(h));
+}
+
+# The operator inside `h`.
+#must_use
+fn _kana_hamiltonian_op(h: *KanaHamiltonian): *KanaOperator {
+    return h;
+}
+
+# The dissipators' buffer inside `h`.
+#must_use
+fn _kana_hamiltonian_dissipators(h: *KanaHamiltonian): *KanaBuf {
+    var p = h;
+    return p + offsetof(KanaHamiltonian, dissipators);
+}
+
+# Dissipator k of `h`, which has it.
+#must_use
+fn _kana_dissipator_at(h: *KanaHamiltonian, k): *KanaDissipator {
+    return h.dissipators.ptr + k * sizeof(KanaDissipator);
+}
+
+# The operator inside a dissipator.
+#must_use
+fn _kana_dissipator_op(d: *KanaDissipator): *KanaOperator {
+    var p = d;
+    return p + offsetof(KanaDissipator, op);
+}
+
+# Makes `out`, which must have been initialised, the Hamiltonian of a closed system with a copy of `op`.
+# kana_hamiltonian_add_dissipator opens it.
+fn kana_hamiltonian_new(out: *KanaHamiltonian, op: *KanaOperator, err: *KanaError = 0): i64 {
+    var next: KanaOperator;
+    kana_operator_init(&next, out.op.elements.owner);
+    var e = kana_operator_clone(&next, op, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    kana_hamiltonian_drop(out);
+    return _kana_operator_take(_kana_hamiltonian_op(out), _kana_operator_buf(&next), next.dim);
+}
+
+# Adds a dissipator with the rate γ and a copy of the collapse operator `op`.
+fn kana_hamiltonian_add_dissipator(h: *KanaHamiltonian, rate: f64, op: *KanaOperator, err: *KanaError = 0): i64 {
+    var d: KanaDissipator;
+    d.rate = rate;
+    kana_operator_init(_kana_dissipator_op(&d), h.op.elements.owner);
+    var e = kana_operator_clone(_kana_dissipator_op(&d), op, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    if (_kana_buf_append(_kana_hamiltonian_dissipators(h), &d, 1, sizeof(KanaDissipator)) == KANA_ERR_NONE) {
+        return KANA_ERR_NONE;
+    }
+    kana_operator_drop(_kana_dissipator_op(&d));
+    return _kana_no_memory(err);
+}
+
+# Makes `out` a copy of `h`.
+fn kana_hamiltonian_clone(out: *KanaHamiltonian, h: *KanaHamiltonian, err: *KanaError = 0): i64 {
+    var next: KanaHamiltonian;
+    kana_hamiltonian_init(&next, out.op.elements.owner);
+    var e = kana_hamiltonian_new(&next, _kana_hamiltonian_op(h), err);
+    var k = 0;
+    while (k < h.dissipators.len && e == KANA_ERR_NONE) {
+        var d: *KanaDissipator = _kana_dissipator_at(h, k);
+        e = kana_hamiltonian_add_dissipator(&next, d.rate, _kana_dissipator_op(d), err);
+        k = k + 1;
+    }
+    if (e != KANA_ERR_NONE) {
+        kana_hamiltonian_drop(&next);
+        return e;
+    }
+    return _kana_hamiltonian_take(out, &next);
+}
+
+# Gives `out` what `next` holds in place of its own, and leaves `next` with nothing.
+fn _kana_hamiltonian_take(out: *KanaHamiltonian, next: *KanaHamiltonian): i64 {
+    kana_hamiltonian_drop(out);
+    memcpy(out, next, sizeof(KanaHamiltonian));
+    return KANA_ERR_NONE;
+}
+
+# 1 when the system is open: it has dissipators.
+#must_use
+fn kana_hamiltonian_is_open(h: *KanaHamiltonian): i64 {
+    return h.dissipators.len > 0;
+}
+
+# The dimension of the system.
+#must_use
+fn kana_hamiltonian_dim(h: *KanaHamiltonian): i64 {
+    return h.op.dim;
+}
+
+# ── closed systems ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` the state e^(−iHt)|s⟩ after the time t. The system must be closed. KANA_ERR_NOT_UNITARY when H is not
+# Hermitian, and so does not keep the norm.
+fn kana_hamiltonian_evolve_state(out: *KanaStateVector, h: *KanaHamiltonian, s: *KanaStateVector, t: f64,
+  err: *KanaError = 0): i64 {
+    if (h.dissipators.len > 0) { return _kana_invalid(err, "use evolve_density for open systems with dissipators"); }
+    if (h.op.dim != s.amps.len) { return _kana_dimension_mismatch(err, h.op.dim, s.amps.len); }
+    var u: KanaOperator;
+    kana_operator_init(&u, 0);
+    var e = kana_hamiltonian_evolution_operator(&u, h, t, err);
+    if (e == KANA_ERR_NONE) { e = kana_operator_apply(out, &u, s, err); }
+    kana_operator_drop(&u);
+    return e;
+}
+
+# Makes `out` the operator e^(−iHt) of evolution over the time t.
+#
+# A Hermitian H, one within 1e-12 of its largest entry of its adjoint, is V Λ V†, and this is V e^(−iΛt) V†, which is
+# unitary to rounding for any t. Any other is scaled until ‖Ht‖₁ is at most ½, summed as a Taylor series, and squared
+# back; a ‖Ht‖₁ past 2^60 is refused.
+fn kana_hamiltonian_evolution_operator(out: *KanaOperator, h: *KanaHamiltonian, t: f64, err: *KanaError = 0): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::dynamics::evolution_operator");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    if (f64_is_finite(t) == 0) { return _kana_invalid(err, "time step {} is not finite", t); }
+    var n = h.op.dim;
+    var m: *f64 = _kana_f64s(h.op.elements.ptr);
+    var next: KanaOperator;
+    kana_operator_init(&next, out.elements.owner);
+    var e = KANA_ERR_NONE;
+    if (_kana_is_hermitian(m, n) == 1) {
+        e = _kana_evolve_hermitian(&next, m, n, t, err);
+    } else {
+        e = _kana_evolve_scaled(&next, m, n, t, err);
+    }
+    if (e == KANA_ERR_NONE) { e = _kana_check_matrix("operator", n, next.elements.ptr, n * n, err); }
+    if (e != KANA_ERR_NONE) {
+        kana_operator_drop(&next);
+        return e;
+    }
+    return _kana_operator_take(out, _kana_operator_buf(&next), n);
+}
+
+# 1 when the n × n matrix `m` is its adjoint, to within a part of its largest entry.
+#must_use
+fn _kana_is_hermitian(m: *f64, n): i64 {
+    var top: f64 = 0.0;
+    var k = 0;
+    while (k < n * n) {
+        top = _kana_max(top, _kana_hypot(m[2 * k], m[2 * k + 1]));
+        k = k + 1;
+    }
+    var tol: f64 = _KANA_HERMITIAN_TOLERANCE * top;
+    var i = 0;
+    while (i < n) {
+        var j = i;
+        while (j < n) {
+            var a = 2 * (i * n + j);
+            var b = 2 * (j * n + i);
+            if (f64_abs(m[a] - m[b]) > tol || f64_abs(m[a + 1] + m[b + 1]) > tol) { return 0; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Fills `out`, a new operator, with V e^(−iΛt) V† for the Hermitian matrix `m`.
+fn _kana_evolve_hermitian(out: *KanaOperator, m: *f64, n, t: f64, err: *KanaError): i64 {
+    var eig: KanaEigen;
+    var phases: KanaBuf;
+    _kana_eigen_init(&eig, 0);
+    kana_buf_init(&phases, 0);
+    var e = _kana_hermitian_eigen(&eig, m, n, 1) | _kana_buf_zeroed(&phases, n, _KANA_C);
+    e = e | _kana_buf_zeroed(_kana_operator_buf(out), n * n, _KANA_C);
+    if (e == KANA_ERR_NONE) {
+        var f: *f64 = _kana_f64s(phases.ptr);
+        var v: *f64 = _kana_f64s(eig.vectors.ptr);
+        var to: *f64 = _kana_f64s(out.elements.ptr);
+        var k = 0;
+        while (k < n) {
+            var l: f64 = load64(eig.values.ptr + 8 * k);
+            var s, c = _kana_sin_cos(-l * t);
+            f[2 * k] = c;
+            f[2 * k + 1] = s;
+            k = k + 1;
+        }
+        k = 0;
+        while (k < n * n) {
+            var x: *f64 = v + 2 * n * (k / n);
+            var y: *f64 = v + 2 * n * (k % n);
+            var re: f64 = 0.0;
+            var im: f64 = 0.0;
+            var j = 0;
+            while (j < 2 * n) {
+                var pr: f64 = x[j] * f[j] - x[j + 1] * f[j + 1];
+                var pi: f64 = x[j] * f[j + 1] + x[j + 1] * f[j];
+                re = re + (pr * y[j] + pi * y[j + 1]);
+                im = im + (pi * y[j] - pr * y[j + 1]);
+                j = j + 2;
+            }
+            to[2 * k] = re;
+            to[2 * k + 1] = im;
+            k = k + 1;
+        }
+    }
+    _kana_eigen_drop(&eig);
+    kana_buf_drop(&phases);
+    if (e != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return KANA_ERR_NONE;
+}
+
+# The most terms of the Taylor series: at ‖M‖₁ ≤ ½ each is at most half the last, and 18 reach the last bit.
+const _KANA_TAYLOR_TERMS = 30;
+
+# Fills `out`, a new operator, with e^(−iHt) for the matrix H at `h`, by scaling and squaring.
+fn _kana_evolve_scaled(out: *KanaOperator, h: *f64, n, t: f64, err: *KanaError): i64 {
+    var norm: f64 = 0.0;                         # the 1-norm of Ht, the largest sum of a column's sizes
+    var finite = 1;
+    var j = 0;
+    while (j < n) {
+        var sum: f64 = 0.0;
+        var i = 0;
+        while (i < n) {
+            sum = sum + _kana_hypot(h[2 * (i * n + j)] * t, h[2 * (i * n + j) + 1] * t);
+            i = i + 1;
+        }
+        if (f64_is_finite(sum) == 0) { finite = 0; }
+        norm = _kana_max(norm, sum);
+        j = j + 1;
+    }
+    if (finite == 0 || norm > 1152921504606846976.0) {
+        return _kana_invalid(err, "‖Ht‖₁ = {} is too large for a non-Hermitian generator", norm);
+    }
+    var squarings = 0;
+    while (norm * _kana_half_pow(squarings) > 0.5) { squarings = squarings + 1; }
+    var scale: f64 = _kana_half_pow(squarings);
+    var size = _KANA_C * n * n;
+    var work: KanaBuf;                           # M, the term and the next one
+    kana_buf_init(&work, 0);
+    if ((_kana_buf_zeroed(&work, 3 * n * n, _KANA_C) | _kana_buf_zeroed(_kana_operator_buf(out), n * n, _KANA_C))
+      != KANA_ERR_NONE) {
+        kana_buf_drop(&work);
+        return _kana_no_memory(err);
+    }
+    var m: *f64 = _kana_f64s(work.ptr);
+    var term: *f64 = m + 2 * n * n;
+    var next: *f64 = term + 2 * n * n;
+    var sum: *f64 = _kana_f64s(out.elements.ptr);
+    var k = 0;
+    while (k < 2 * n * n) {                      # −iHt is Im(H)t − i Re(H)t
+        m[k] = h[k + 1] * t * scale;
+        m[k + 1] = -h[k] * t * scale;
+        k = k + 2;
+    }
+    _kana_set_identity(sum, n);
+    _kana_set_identity(term, n);
+    var step = 1;
+    while (step <= _KANA_TAYLOR_TERMS) {
+        _kana_matmul(term, m, n, next);
+        var inv: f64 = 1.0 / f64_from(step);
+        var largest: f64 = 0.0;
+        k = 0;
+        while (k < 2 * n * n) {
+            var x: f64 = next[k] * inv;
+            term[k] = x;
+            sum[k] = sum[k] + x;
+            largest = _kana_max(largest, f64_abs(x));
+            k = k + 1;
+        }
+        if (largest <= _KANA_EPSILON * 0.01) { break; }
+        step = step + 1;
+    }
+    while (squarings > 0) {
+        _kana_matmul(sum, sum, n, next);
+        memcpy(sum, next, size);
+        squarings = squarings - 1;
+    }
+    return kana_buf_drop(&work);
+}
+
+# ── open systems ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Lindblad's generator as the integrator uses it: dρ/dt = A ρ + ρ B + Σ γₖ Lₖ ρ Lₖ†, with K = Σ γₖ Lₖ†Lₖ, A = −iH −
+# K/2 and B = iH − K/2. It is the same sum, term by term, whether or not H and ρ are Hermitian.
+struct KanaGenerator {
+    h: *KanaHamiltonian;
+    n;
+    a: *f64;
+    b: *f64;
+    t: *f64;                   # room for one matrix
+}
+
+# KANA_ERR_NONE when every dissipator of `h` has its dimension, and a rate that is finite and not negative.
+fn _kana_check_dissipators(h: *KanaHamiltonian, err: *KanaError): i64 {
+    var k = 0;
+    while (k < h.dissipators.len) {
+        var d: *KanaDissipator = _kana_dissipator_at(h, k);
+        if (d.op.dim != h.op.dim) { return _kana_dimension_mismatch(err, h.op.dim, d.op.dim); }
+        if (f64_is_finite(d.rate) == 0 || d.rate < 0.0) {
+            return _kana_invalid(err, "dissipator {i} has rate {}; rates must be finite and ≥ 0", k, d.rate);
+        }
+        k = k + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# Fills in A and B of `g`, whose other fields are set. `work` is room for two matrices.
+fn _kana_generator(g: *KanaGenerator, work: *f64): i64 {
+    var n = g.n;
+    var count = 2 * n * n;
+    var k_sum: *f64 = g.b;                       # K, until B is written over it
+    var ld: *f64 = work;
+    var ldl: *f64 = work + count;
+    memset(k_sum, 0, 8 * count);
+    var j = 0;
+    while (j < g.h.dissipators.len) {
+        var d: *KanaDissipator = _kana_dissipator_at(g.h, j);
+        var rate: f64 = d.rate;
+        _kana_dagger(d.op.elements.ptr, n, ld);
+        _kana_matmul(ld, d.op.elements.ptr, n, ldl);
+        var i = 0;
+        while (i < count) {
+            k_sum[i] = k_sum[i] + rate * ldl[i];
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    var h: *f64 = _kana_f64s(g.h.op.elements.ptr);
+    var a: *f64 = g.a;
+    var k = 0;
+    while (k < count) {
+        var hr: f64 = h[k];
+        var hi: f64 = h[k + 1];
+        var kr: f64 = 0.5 * k_sum[k];
+        var ki: f64 = 0.5 * k_sum[k + 1];
+        a[k] = hi - kr;
+        a[k + 1] = -hr - ki;
+        k_sum[k] = -hi - kr;
+        k_sum[k + 1] = hr - ki;
+        k = k + 2;
+    }
+    return 0;
+}
+
+# Puts dρ/dt at `out`.
+fn _kana_lindblad(out: *f64, g: *KanaGenerator, rho: *f64): i64 {
+    var n = g.n;
+    var count = 2 * n * n;
+    var t: *f64 = g.t;
+    _kana_matmul(g.a, rho, n, out);
+    _kana_matmul(rho, g.b, n, t);
+    var i = 0;
+    while (i < count) {
+        out[i] = out[i] + t[i];
+        i = i + 1;
+    }
+    var j = 0;
+    while (j < g.h.dissipators.len) {
+        var d: *KanaDissipator = _kana_dissipator_at(g.h, j);
+        var rate: f64 = d.rate;
+        _kana_matmul(d.op.elements.ptr, rho, n, t);
+        i = 0;
+        while (i < count) {                      # γ L ρ, so that its product with L† adds straight to `out`
+            t[i] = rate * t[i];
+            i = i + 1;
+        }
+        _kana_matmul_dagger_add(t, d.op.elements.ptr, n, out);
+        j = j + 1;
+    }
+    return 0;
+}
+
+# Makes `out` the state that `rho` is after the time t by Lindblad's equation, integrated with `steps` equal steps, at
+# least 1, of the classic Runge–Kutta method.
+fn kana_hamiltonian_evolve_density(out: *KanaDensityMatrix, h: *KanaHamiltonian, rho: *KanaDensityMatrix, t: f64, steps,
+  err: *KanaError = 0): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::dynamics::evolve_density");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var n = h.op.dim;
+    if (rho.dim != n) { return _kana_dimension_mismatch(err, n, rho.dim); }
+    if (steps <= 0) { return _kana_invalid(err, "steps must be > 0"); }
+    if (f64_is_finite(t) == 0) { return _kana_invalid(err, "time {} is not finite", t); }
+    var e = _kana_check_dissipators(h, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var next: KanaDensityMatrix;
+    var work: KanaBuf;                           # A, B, a spare, the stage's input and the four slopes
+    kana_density_init(&next, out.elements.owner);
+    kana_buf_init(&work, 0);
+    e = kana_density_clone(&next, rho, err);
+    if (e == KANA_ERR_NONE && _kana_buf_zeroed(&work, 8 * n * n, _KANA_C) != KANA_ERR_NONE) {
+        e = _kana_no_memory(err);
+    }
+    if (e == KANA_ERR_NONE) {
+        var count = 2 * n * n;
+        var g: KanaGenerator;
+        g.h = h;
+        g.n = n;
+        g.a = _kana_f64s(work.ptr);
+        g.b = _kana_f64s(work.ptr + 8 * count);
+        g.t = _kana_f64s(work.ptr + 16 * count);
+        var slopes: *f64 = _kana_f64s(work.ptr + 32 * count);
+        _kana_generator(&g, slopes);
+        _kana_runge_kutta(next.elements.ptr, &g, work.ptr + 24 * count, slopes, t / f64_from(steps), steps);
+        e = _kana_check_matrix("density matrix", n, next.elements.ptr, n * n, err);
+    }
+    kana_buf_drop(&work);
+    if (e != KANA_ERR_NONE) {
+        kana_density_drop(&next);
+        return e;
+    }
+    return _kana_density_take(out, _kana_density_buf(&next), n);
+}
+
+# Takes the matrix at `rho` through `steps` steps of length `h`. `input` is room for one matrix, and `slopes` for four.
+fn _kana_runge_kutta(rho: *f64, g: *KanaGenerator, input: *f64, slopes: *f64, h: f64, steps): i64 {
+    var count = 2 * g.n * g.n;
+    var k1: *f64 = slopes;
+    var k2: *f64 = k1 + count;
+    var k3: *f64 = k2 + count;
+    var k4: *f64 = k3 + count;
+    while (steps > 0) {
+        _kana_lindblad(k1, g, rho);
+        _kana_step_from(input, rho, k1, 0.5 * h, count);
+        _kana_lindblad(k2, g, input);
+        _kana_step_from(input, rho, k2, 0.5 * h, count);
+        _kana_lindblad(k3, g, input);
+        _kana_step_from(input, rho, k3, h, count);
+        _kana_lindblad(k4, g, input);
+        var w: f64 = h / 6.0;
+        var i = 0;
+        while (i < count) {
+            rho[i] = rho[i] + w * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+            i = i + 1;
+        }
+        steps = steps - 1;
+    }
+    return 0;
+}
+
+# out = x + w k, for `count` f64s.
+fn _kana_step_from(out: *f64, x: *f64, k: *f64, w: f64, count): i64 {
+    var i = 0;
+    while (i < count) {
+        out[i] = x[i] + w * k[i];
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Puts the expectation value Tr(O ρ) of the observable O, `op`, in the state `rho` at `out`.
+fn kana_expectation_value(out: *KanaComplex, op: *KanaOperator, rho: *KanaDensityMatrix, err: *KanaError = 0): i64 {
+    if (op.dim != rho.dim) { return _kana_dimension_mismatch(err, op.dim, rho.dim); }
+    var n = op.dim;
+    var o: *f64 = _kana_f64s(op.elements.ptr);
+    var r: *f64 = _kana_f64s(rho.elements.ptr);
+    var re: f64 = 0.0;
+    var im: f64 = 0.0;
+    var k = 0;
+    while (k < n * n) {
+        var at = 2 * ((k % n) * n + k / n);
+        re = re + (o[2 * k] * r[at] - o[2 * k + 1] * r[at + 1]);
+        im = im + (o[2 * k] * r[at + 1] + o[2 * k + 1] * r[at]);
+        k = k + 1;
+    }
+    out.re = re;
+    out.im = im;
+    return KANA_ERR_NONE;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the Hamiltonian as JSON to `out`. Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+fn kana_hamiltonian_to_json(h: *KanaHamiltonian, out: *KanaBuf): i64 {
+    var before = out.len;
+    var e = _kana_buf_cstr(out, "{") | _kana_json_put_key(out, "operator");
+    e = e | kana_operator_to_json(_kana_hamiltonian_op(h), out) | _kana_json_put_key(out, "dissipators");
+    e = e | _kana_json_put_list(out, _kana_hamiltonian_dissipators(h), &_kana_json_put_dissipator,
+      sizeof(KanaDissipator));
+    e = e | _kana_buf_cstr(out, "}");
+    if (e == KANA_ERR_NONE) { return e; }
+    out.len = before;
+    return KANA_ERR_OUT_OF_MEMORY;
+}
+
+# Appends a dissipator as serde writes a pair: `[rate,operator]`.
+fn _kana_json_put_dissipator(d: *KanaDissipator, out: *KanaBuf): i64 {
+    var e = _kana_buf_cstr(out, "[") | _kana_json_put_f64(out, d.rate) | _kana_buf_cstr(out, ",");
+    return e | kana_operator_to_json(_kana_dissipator_op(d), out) | _kana_buf_cstr(out, "]");
+}
+
+# Adds the operator that the node `v` is, checked as kana_operator_new checks it, to `h`: as its own, or with `rate`
+# as a dissipator when `own` is 0. Returns the error's code.
+fn _kana_json_hamiltonian_part(r: *KanaJson, v, h: *KanaHamiltonian, own, rate: f64, err: *KanaError): i64 {
+    var raw: KanaOperator;
+    kana_operator_init(&raw, 0);
+    _kana_json_operator(r, v, &raw);
+    var e = r.code;
+    if (e == KANA_ERR_NONE) {
+        if (raw.dim <= 0) { e = _kana_invalid(err, "operator dimension must be > 0"); }
+        if (e == KANA_ERR_NONE) {
+            e = _kana_check_matrix("operator", raw.dim, raw.elements.ptr, raw.elements.len, err);
+        }
+        if (e != KANA_ERR_NONE) { e = _kana_json_invalid(err); }
+    }
+    if (e == KANA_ERR_NONE && own == 1) { e = kana_hamiltonian_new(h, &raw, err); }
+    if (e == KANA_ERR_NONE && own == 0) { e = kana_hamiltonian_add_dissipator(h, rate, &raw, err); }
+    kana_operator_drop(&raw);
+    return e;
+}
+
+# Reads the `n` bytes at `p` as the JSON of a Hamiltonian into `out`. Its operators are checked as kana_operator_new
+# does, and its rates and dimensions when they are used.
+fn kana_hamiltonian_from_json(out: *KanaHamiltonian, p, n, err: *KanaError = 0): i64 {
+    var r: KanaJson;
+    var read: KanaHamiltonian;
+    kana_hamiltonian_init(&read, out.op.elements.owner);
+    var v = _kana_json_struct(&r, _kana_json_open(&r, p, n, err), 2);
+    var e = _kana_json_hamiltonian_part(&r, _kana_json_field(&r, v, 0, "operator"), &read, 1, 0.0, err);
+    var list = 0;
+    if (e == KANA_ERR_NONE) { list = _kana_json_array(&r, _kana_json_field(&r, v, 1, "dissipators"), -1); }
+    var k = 0;
+    while (k < bayan_json_v_arr_len(list) && e == KANA_ERR_NONE) {
+        var pair = _kana_json_array(&r, bayan_json_v_arr_get(list, k), 2);
+        var rate: f64 = _kana_json_f64(&r, bayan_json_v_arr_get(pair, 0));
+        e = _kana_json_hamiltonian_part(&r, bayan_json_v_arr_get(pair, 1), &read, 0, rate, err);
+        k = k + 1;
+    }
+    var closed = _kana_json_close(&r);
+    if (e == KANA_ERR_NONE) { e = closed; }
+    if (e == KANA_ERR_NONE) { return _kana_hamiltonian_take(out, &read); }
+    kana_hamiltonian_drop(&read);
+    return e;
+}

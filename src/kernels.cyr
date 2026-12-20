@@ -1,0 +1,347 @@
+# kernels.cyr — a gate on the amplitudes of a register, in place.
+# spec: kernels.rs
+#
+# Qubit 0 is the most significant bit of a basis index, so qubit q of n has the bit 1 << (n − 1 − q). A gate on k qubits
+# couples the 2^k amplitudes whose indices differ only in those k bits.
+
+# The bit of qubit q in the indices of an n-qubit register.
+#must_use
+#pure
+fn _kana_qubit_bit(n, q): i64 {
+    return 1 << (n - 1 - q);
+}
+
+# A gate laid out for its targets. Group g of the register is the 2^k amplitudes whose index is g with the targets' bits
+# put in.
+#
+# A gate on one qubit, and every controlled gate, SWAP, Toffoli and Fredkin, changes at most two amplitudes of a
+# group: it is a 2 × 2 matrix on that pair, whatever the number of its qubits. Any other is kept as its rows that
+# change an amplitude, and of those the entries that are not 0.
+struct KanaPlan {
+    qubits;                    # how many the gate is on
+    bit: i64[3];               # the targets' bits, the lowest first
+    kind;                      # a _KANA_PAIR_*, or _KANA_ROWS
+    low;                       # of a pair: the bits that the first's index adds to its group's
+    high;                      # ... and the second's
+    pair: f64[8];              # ... and its matrix
+    rows;                      # of any other: how many rows there are
+    row: i64[8];               # for each row, the bits its amplitude's index adds to its group's
+    first: i64[9];             # ... and its first entry; the last is the entries' count
+    column: i64[64];           # for each entry, the bits that its column's amplitude adds
+    re: f64[64];
+    im: f64[64];
+}
+
+# What a plan's gate is: rows of any kind, or a pair whose matrix has no entry that is 0 for sure, or only real ones,
+# or only those on its diagonal, or is the exchange of the two. They are the same sums with the products by 0 and 1
+# left out.
+enum KanaPlanKind {
+    _KANA_ROWS = 0;
+    _KANA_PAIR_ANY = 1;
+    _KANA_PAIR_REAL = 2;
+    _KANA_PAIR_DIAGONAL = 3;
+    _KANA_PAIR_SWAP = 4;
+}
+
+# Makes `plan`, whose qubits and bits are set, the 2 × 2 matrix `m` on the pair at `low` and `high`.
+fn _kana_plan_pair(plan: *KanaPlan, m: *f64, low, high): i64 {
+    plan.low = low;
+    plan.high = high;
+    var k = 0;
+    while (k < 8) {
+        plan.pair[k] = m[k];
+        k = k + 1;
+    }
+    plan.kind = _KANA_PAIR_ANY;
+    if (m[2] == 0.0 && m[3] == 0.0 && m[4] == 0.0 && m[5] == 0.0) {
+        plan.kind = _KANA_PAIR_DIAGONAL;
+    } elif (m[1] == 0.0 && m[3] == 0.0 && m[5] == 0.0 && m[7] == 0.0) {
+        plan.kind = _KANA_PAIR_REAL;
+        if (m[0] == 0.0 && m[2] == 1.0 && m[4] == 1.0 && m[6] == 0.0) { plan.kind = _KANA_PAIR_SWAP; }
+    }
+    return 0;
+}
+
+# Applies a pair's plan to the groups `from` to `to` − 1 of the amplitudes at `amps`. Groups that follow one another
+# do so in memory too, as far as the lowest target's bit, so a run of them is two lanes that are walked together.
+fn _kana_apply_pair(amps: *f64, plan: *KanaPlan, from, to): i64 {
+    var ar: f64 = plan.pair[0];
+    var ai: f64 = plan.pair[1];
+    var br: f64 = plan.pair[2];
+    var bi: f64 = plan.pair[3];
+    var cr: f64 = plan.pair[4];
+    var ci: f64 = plan.pair[5];
+    var dr: f64 = plan.pair[6];
+    var di: f64 = plan.pair[7];
+    var b0 = plan.bit[0];
+    var b1 = plan.bit[1];
+    var b2 = plan.bit[2];
+    var qubits = plan.qubits;
+    var kind = plan.kind;
+    var first = plan.low;
+    var second = plan.high;
+    var g = from;
+    while (g < to) {
+        var low = g & (b0 - 1);
+        var run = b0 - low;
+        if (run > to - g) { run = to - g; }
+        var base = ((g ^ low) << 1) | low;
+        if (qubits > 1) {
+            low = base & (b1 - 1);
+            base = ((base ^ low) << 1) | low;
+            if (qubits > 2) {
+                low = base & (b2 - 1);
+                base = ((base ^ low) << 1) | low;
+            }
+        }
+        var x: *f64 = amps + 2 * (base | first);
+        var y: *f64 = amps + 2 * (base | second);
+        var end: *f64 = x + 2 * run;
+        g = g + run;
+        var xr: f64 = 0.0;
+        var xi: f64 = 0.0;
+        var yr: f64 = 0.0;
+        var yi: f64 = 0.0;
+        if (kind == _KANA_PAIR_ANY) {
+            while (x < end) {
+                xr = x[0];
+                xi = x[1];
+                yr = y[0];
+                yi = y[1];
+                x[0] = ar * xr - ai * xi + br * yr - bi * yi;
+                x[1] = ar * xi + ai * xr + br * yi + bi * yr;
+                y[0] = cr * xr - ci * xi + dr * yr - di * yi;
+                y[1] = cr * xi + ci * xr + dr * yi + di * yr;
+                x = x + 2;
+                y = y + 2;
+            }
+        } elif (kind == _KANA_PAIR_REAL) {
+            while (x < end) {
+                xr = x[0];
+                xi = x[1];
+                yr = y[0];
+                yi = y[1];
+                x[0] = ar * xr + br * yr;
+                x[1] = ar * xi + br * yi;
+                y[0] = cr * xr + dr * yr;
+                y[1] = cr * xi + dr * yi;
+                x = x + 2;
+                y = y + 2;
+            }
+        } elif (kind == _KANA_PAIR_SWAP) {
+            while (x < end) {
+                xr = x[0];
+                xi = x[1];
+                x[0] = y[0];
+                x[1] = y[1];
+                y[0] = xr;
+                y[1] = xi;
+                x = x + 2;
+                y = y + 2;
+            }
+        } else {
+            if (ar != 1.0 || ai != 0.0) { _kana_scale(x, run, ar, ai); }
+            if (dr != 1.0 || di != 0.0) { _kana_scale(y, run, dr, di); }
+        }
+    }
+    return 0;
+}
+
+# Multiplies the `count` complex numbers at `x` by re + i im.
+fn _kana_scale(x: *f64, count, re: f64, im: f64): i64 {
+    var end: *f64 = x + 2 * count;
+    while (x < end) {
+        var xr: f64 = x[0];
+        var xi: f64 = x[1];
+        x[0] = re * xr - im * xi;
+        x[1] = re * xi + im * xr;
+        x = x + 2;
+    }
+    return 0;
+}
+
+# Lays `m`, the 2^k × 2^k matrix of a gate on the k qubits whose bits are at `bits`, out in `plan`. Target j is bit
+# k − 1 − j of the matrix's index. With `pairs` 0 a gate on more than one qubit is kept by its rows without more ado.
+fn _kana_plan(plan: *KanaPlan, bits: *i64, k, m: *f64, pairs = 1): i64 {
+    plan.qubits = k;
+    if (k == 1) {
+        plan.bit[0] = bits[0];
+        return _kana_plan_pair(plan, m, 0, bits[0]);
+    }
+    var side = 1 << k;
+    var adds: i64[8];
+    var g = 0;
+    while (g < side) {
+        adds[g] = 0;
+        var j = 0;
+        while (j < k) {
+            if (((g >> (k - 1 - j)) & 1) == 1) { adds[g] = adds[g] | bits[j]; }
+            j = j + 1;
+        }
+        g = g + 1;
+    }
+    var i = 0;
+    while (i < k) {
+        var b = bits[i];
+        var at = i;
+        while (at > 0 && plan.bit[at - 1] > b) {
+            plan.bit[at] = plan.bit[at - 1];
+            at = at - 1;
+        }
+        plan.bit[at] = b;
+        i = i + 1;
+    }
+    var rows = 0;
+    var entries = 0;
+    var r = 0;
+    while (r < side) {
+        var start = entries;
+        var others = 0;
+        var c = 0;
+        while (c < side) {
+            var re: f64 = m[2 * (r * side + c)];
+            var im: f64 = m[2 * (r * side + c) + 1];
+            if (re != 0.0 || im != 0.0) {
+                plan.column[entries] = adds[c];
+                plan.re[entries] = re;
+                plan.im[entries] = im;
+                entries = entries + 1;
+                if (c != r || re != 1.0 || im != 0.0) { others = 1; }
+            }
+            c = c + 1;
+        }
+        if (others == 1 || entries == start) {
+            plan.row[rows] = adds[r];
+            plan.first[rows] = start;
+            rows = rows + 1;
+        } else {
+            entries = start;                    # a row of the identity
+        }
+        r = r + 1;
+    }
+    plan.first[rows] = entries;
+    plan.rows = rows;
+    plan.kind = _KANA_ROWS;
+    if (rows > 2 || pairs == 0) { return 0; }
+    # The pair's two indices. A gate that changes only one is the diagonal one with a 1 for the other, any other.
+    var one = 0;
+    var other = 0;
+    if (rows > 0) { one = plan.row[0]; }
+    other = one ^ bits[0];
+    if (rows == 2) { other = plan.row[1]; }
+    var pair: f64[8];
+    memset(&pair, 0, 64);
+    pair[6] = 1.0;
+    if (rows == 0) { pair[0] = 1.0; }
+    if (rows == 2) { pair[6] = 0.0; }
+    r = 0;
+    while (r < rows) {
+        var e = plan.first[r];
+        while (e < plan.first[r + 1]) {
+            var place = 0;
+            if (plan.column[e] == other) { place = 1; } elif (plan.column[e] != one) { return 0; }
+            pair[4 * r + 2 * place] = plan.re[e];
+            pair[4 * r + 2 * place + 1] = plan.im[e];
+            e = e + 1;
+        }
+        r = r + 1;
+    }
+    return _kana_plan_pair(plan, &pair, one, other);
+}
+
+# Applies a plan to the groups `from` to `to` − 1 of the amplitudes at `amps`. Group g's index is g with a 0 put in at
+# each target's bit.
+fn _kana_apply_plan(amps: *f64, plan: *KanaPlan, from, to): i64 {
+    if (plan.kind != _KANA_ROWS) { return _kana_apply_pair(amps, plan, from, to); }
+    var out: f64[16];
+    var rows = plan.rows;
+    var k = plan.qubits;
+    var g = from;
+    while (g < to) {
+        var base = g;
+        var j = 0;
+        while (j < k) {
+            var low = base & (plan.bit[j] - 1);
+            base = ((base ^ low) << 1) | low;
+            j = j + 1;
+        }
+        var r = 0;
+        while (r < rows) {
+            var re: f64 = 0.0;
+            var im: f64 = 0.0;
+            var e = plan.first[r];
+            var end = plan.first[r + 1];
+            while (e < end) {
+                var at = 2 * (base | plan.column[e]);
+                var mr: f64 = plan.re[e];
+                var mi: f64 = plan.im[e];
+                var xr: f64 = amps[at];
+                var xi: f64 = amps[at + 1];
+                re = re + (mr * xr - mi * xi);
+                im = im + (mr * xi + mi * xr);
+                e = e + 1;
+            }
+            out[2 * r] = re;
+            out[2 * r + 1] = im;
+            r = r + 1;
+        }
+        r = 0;
+        while (r < rows) {
+            var to_at = 2 * (base | plan.row[r]);
+            amps[to_at] = out[2 * r];
+            amps[to_at + 1] = out[2 * r + 1];
+            r = r + 1;
+        }
+        g = g + 1;
+    }
+    return 0;
+}
+
+# The largest register whose gates are applied without looking for a cheaper form first: on so few amplitudes the search
+# costs more than it saves.
+const _KANA_SMALL_QUBITS = 5;
+
+# Applies the 2 × 2 matrix `m` to the qubit with the bit `bit` of the `len` amplitudes at `amps`.
+fn _kana_apply_small(amps: *f64, len, bit, m: *f64): i64 {
+    var ar: f64 = m[0];
+    var ai: f64 = m[1];
+    var br: f64 = m[2];
+    var bi: f64 = m[3];
+    var cr: f64 = m[4];
+    var ci: f64 = m[5];
+    var dr: f64 = m[6];
+    var di: f64 = m[7];
+    var i = 0;
+    while (i < len) {
+        if ((i & bit) == 0) {
+            var x: *f64 = amps + 2 * i;
+            var y: *f64 = x + 2 * bit;
+            var xr: f64 = x[0];
+            var xi: f64 = x[1];
+            var yr: f64 = y[0];
+            var yi: f64 = y[1];
+            x[0] = ar * xr - ai * xi + br * yr - bi * yi;
+            x[1] = ar * xi + ai * xr + br * yi + bi * yr;
+            y[0] = cr * xr - ci * xi + dr * yr - di * yi;
+            y[1] = cr * xi + ci * xr + dr * yi + di * yr;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Applies the 2^k × 2^k matrix `m` to the k qubits `targets`, one to three of them, of the n-qubit register at `amps`.
+fn _kana_apply_gate(amps: *f64, n, targets: *i64, k, m: *f64): i64 {
+    if (k == 1 && n <= _KANA_SMALL_QUBITS) {
+        return _kana_apply_small(amps, 1 << n, _kana_qubit_bit(n, targets[0]), m);
+    }
+    var bits: i64[3];
+    var j = 0;
+    while (j < k) {
+        bits[j] = _kana_qubit_bit(n, targets[j]);
+        j = j + 1;
+    }
+    var plan: KanaPlan;
+    _kana_plan(&plan, &bits, k, m, n > _KANA_SMALL_QUBITS);
+    return _kana_apply_plan(amps, &plan, 0, 1 << (n - k));
+}

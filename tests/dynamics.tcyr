@@ -1,0 +1,439 @@
+# dynamics.tcyr — 1.1.1's tests of dynamics.rs: Schrödinger's and Lindblad's equations, against their solutions.
+
+include "tests/library.cyr"
+
+const R = 0.7071067811865476;        # 1/√2
+const PI_2 = 1.5707963267948966;
+
+# Makes `h` the closed system of Pauli's `which`, 0 to 2 for X, Y and Z, or of no energy for 3.
+fn pauli(h: *KanaHamiltonian, which): i64 {
+    var op: KanaOperator;
+    kana_operator_init(&op);
+    if (which == 0) { kana_operator_pauli_x(&op); }
+    if (which == 1) { kana_operator_pauli_y(&op); }
+    if (which == 2) { kana_operator_pauli_z(&op); }
+    if (which == 3) { kana_operator_new(&op, 2, floats(8), 4); }
+    ok(kana_hamiltonian_new(h, &op), "a Hamiltonian");
+    return kana_operator_drop(&op);
+}
+
+# Makes `op` the 2 × 2 operator |0⟩⟨1|, by which |1⟩ falls.
+fn falling(op: *KanaOperator): i64 {
+    var m: *f64 = floats(8);
+    m[2] = 1.0;
+    return ok(kana_operator_new(op, 2, m, 4), "|0⟩⟨1|");
+}
+
+# Closed systems: nothing happens without energy, and e^(−iXt) is cos t − i sin t X.
+# rust src/dynamics.rs: test_schrodinger_identity_hamiltonian, test_schrodinger_pauli_z
+# rust src/dynamics.rs: test_evolution_operator_unitarity
+# rust src/dynamics.rs: test_evolve_state_rejects_open_system, test_evolution_operator_large_norm
+# rust src/dynamics.rs: test_evolution_stays_unitary_for_long_times, test_evolution_operator_closed_form_x
+fn closed() {
+    test_group("closed systems");
+    var h: KanaHamiltonian;
+    var u: KanaOperator;
+    var s: KanaStateVector;
+    kana_hamiltonian_init(&h);
+    kana_operator_init(&u);
+    kana_state_init(&s);
+    pauli(&h, 3);
+    assert(kana_hamiltonian_is_open(&h) == 0 && kana_hamiltonian_dim(&h) == 2, "closed, of one qubit");
+    ok(kana_state_plus(&s), "|+⟩");
+    ok(kana_hamiltonian_evolve_state(&s, &h, &s, 1.0), "with no energy");
+    assert_amplitude(&s, 0, R, 0.0, 0.0, "stays");
+    pauli(&h, 2);
+    ok(kana_hamiltonian_evolve_state(&s, &h, &s, PI_2), "Z for π/2");
+    assert_amplitude(&s, 0, 0.0, -R, 0.0000000000000002, "-i/√2");
+    assert_amplitude(&s, 1, 0.0, R, 0.0000000000000002, "i/√2");
+    pauli(&h, 0);
+    var times: f64[5];
+    times[0] = 0.0;
+    times[1] = 0.3;
+    times[2] = 7.3;
+    times[3] = -42.0;
+    times[4] = 100.0;
+    var k = 0;
+    while (k < 5) {
+        ok(kana_hamiltonian_evolution_operator(&u, &h, times[k]), "e^(-iXt)");
+        var sn, cs = _kana_sin_cos(times[k]);
+        var m: *f64 = kana_operator_elements(&u);
+        assert_entry(m, 2, 0, 0, cs, 0.0, 0.00000000000001, "cos t");
+        assert_entry(m, 2, 0, 1, 0.0, -sn, 0.00000000000001, "-i sin t");
+        assert_entry(m, 2, 1, 0, 0.0, -sn, 0.00000000000001, "... both");
+        assert_below(_kana_unitarity_deviation(m, 2), 0.000000000000001, "unitary");
+        k = k + 1;
+    }
+    var err: KanaError;
+    kana_error_init(&err);
+    refused(kana_hamiltonian_evolution_operator(&u, &h, F64_NAN, &err), KANA_ERR_INVALID_PARAMETER, "no time at all");
+    assert_streq(text_of(&err), "invalid parameter: time step NaN is not finite", "... says so");
+    # However long, the norm stays.
+    pauli(&h, 2);
+    ok(kana_state_plus(&s), "|+⟩");
+    ok(kana_hamiltonian_evolve_state(&s, &h, &s, 10000000.0), "Z for 1e7");
+    var sl, cl = _kana_sin_cos(10000000.0);
+    assert_near(kana_state_norm(&s), 1.0, 0.0000000000000005, "of norm 1");
+    assert_amplitude(&s, 0, R * cl, -R * sl, 0.0000000000000005, "e^(-it)/√2");
+    var op: KanaOperator;
+    kana_operator_init(&op);
+    var w: *f64 = floats(32);
+    k = 0;
+    while (k < 16) {
+        var r = k / 4;
+        var c = k & 3;
+        w[2 * k] = 0.3 * f64_from(r + c);
+        w[2 * k + 1] = 0.2;
+        if (r > c) { w[2 * k + 1] = -0.2; }
+        if (r == c) {
+            w[2 * k] = f64_from(r) - 1.5;
+            w[2 * k + 1] = 0.0;
+        }
+        k = k + 1;
+    }
+    ok(kana_operator_new(&op, 4, w, 16), "a Hermitian 4 × 4");
+    ok(kana_hamiltonian_new(&h, &op), "as an energy");
+    ok(kana_hamiltonian_evolution_operator(&u, &h, 30000.0), "for 3e4");
+    assert_below(_kana_unitarity_deviation(kana_operator_elements(&u), 4), 0.00000000000001, "unitary");
+    ok(kana_operator_pauli_z(&op), "Z");
+    refused(kana_hamiltonian_evolve_state(&s, &h, &s, 1.0), KANA_ERR_DIMENSION_MISMATCH, "one qubit, not two");
+    pauli(&h, 2);
+    ok(kana_hamiltonian_add_dissipator(&h, 0.1, &op), "opened");
+    assert_eq(kana_hamiltonian_is_open(&h), 1, "open");
+    refused(kana_hamiltonian_evolve_state(&s, &h, &s, 1.0, &err), KANA_ERR_INVALID_PARAMETER, "has no pure states");
+    assert_streq(text_of(&err), "invalid parameter: use evolve_density for open systems with dissipators",
+      "... says so");
+    kana_error_drop(&err);
+    kana_operator_drop(&op);
+    kana_operator_drop(&u);
+    kana_state_drop(&s);
+    kana_hamiltonian_drop(&h);
+    return 0;
+}
+
+# An H that is not Hermitian: e^(−iHt) of H = −iγ|1⟩⟨1| is diag(1, e^(−γt)), and of a nilpotent one 1 − iHt.
+# rust src/dynamics.rs: test_evolution_non_hermitian_generator
+fn losing() {
+    test_group("an H that is not Hermitian");
+    var h: KanaHamiltonian;
+    var op: KanaOperator;
+    var u: KanaOperator;
+    kana_hamiltonian_init(&h);
+    kana_operator_init(&op);
+    kana_operator_init(&u);
+    var m: *f64 = floats(8);
+    m[7] = -0.7;
+    ok(kana_operator_new(&op, 2, m, 4), "-0.7i|1⟩⟨1|");
+    ok(kana_hamiltonian_new(&h, &op), "as an energy");
+    ok(kana_hamiltonian_evolution_operator(&u, &h, 3.0), "for 3");
+    assert_entry(kana_operator_elements(&u), 2, 0, 0, 1.0, 0.0, 0.0, "|0⟩ stays");
+    var want: f64 = ganita_f64_exp_cr(-0.7 * 3.0);
+    assert_entry(kana_operator_elements(&u), 2, 1, 1, want, 0.0, 0.0000000000000002, "|1⟩ decays by e^(-2.1)");
+    ok(kana_hamiltonian_evolution_operator(&u, &h, 400.0), "for 400");
+    want = ganita_f64_exp_cr(-0.7 * 400.0);
+    var e: *f64 = kana_operator_elements(&u);
+    assert_near(e[6] / want, 1.0, 0.0000000000002, "... by e^(-280), to its own digits");
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(kana_state_one(&s), "|1⟩");
+    refused(kana_hamiltonian_evolve_state(&s, &h, &s, 3.0), KANA_ERR_NOT_UNITARY, "does not keep its norm");
+    var big: f64 = ganita_f64_pow_cr(10.0, 300.0);
+    refused(kana_hamiltonian_evolution_operator(&u, &h, big), KANA_ERR_INVALID_PARAMETER, "for 1e300");
+    falling(&op);
+    ok(kana_hamiltonian_new(&h, &op), "|0⟩⟨1|");
+    ok(kana_hamiltonian_evolution_operator(&u, &h, 1000.0), "for 1000");
+    assert_entry(kana_operator_elements(&u), 2, 0, 1, 0.0, -1000.0, 0.0, "is 1 - 1000i|0⟩⟨1|");
+    pauli(&h, 2);
+    big = ganita_f64_pow_cr(10.0, 308.0);
+    ok(kana_hamiltonian_evolution_operator(&u, &h, big), "Z for 1e308 is only a phase");
+    kana_state_drop(&s);
+    kana_operator_drop(&op);
+    kana_operator_drop(&u);
+    kana_hamiltonian_drop(&h);
+    return 0;
+}
+
+# Dephasing and decay have solutions: the one's coherence falls by e^(−2γt), the other's |1⟩ by e^(−γt) and its
+# coherence by e^(−γt/2).
+# rust src/dynamics.rs: test_lindblad_pure_dephasing, test_lindblad_amplitude_damping
+# rust src/dynamics.rs: test_lindblad_amplitude_damping_analytic
+fn open() {
+    test_group("open systems");
+    var h: KanaHamiltonian;
+    var op: KanaOperator;
+    var rho: KanaDensityMatrix;
+    var out: KanaDensityMatrix;
+    kana_hamiltonian_init(&h);
+    kana_operator_init(&op);
+    kana_density_init(&rho);
+    kana_density_init(&out);
+    ok(kana_tomography_single_qubit(&rho, 1.0, 0.0, 0.0), "|+⟩");
+    pauli(&h, 3);
+    ok(kana_operator_pauli_z(&op), "Z");
+    ok(kana_hamiltonian_add_dissipator(&h, 0.1, &op), "dephasing");
+    ok(kana_hamiltonian_evolve_density(&out, &h, &rho, 10.0, 1000), "for 10");
+    var want: f64 = 0.5 * ganita_f64_exp_cr(-2.0);
+    assert_entry(kana_density_elements(&out), 2, 0, 1, want, 0.0, 0.0000000001, "the coherence e^(-2)/2");
+    assert_entry(kana_density_elements(&out), 2, 0, 0, 0.5, 0.0, 0.00000000000001, "and |0⟩ as it was");
+    pauli(&h, 3);
+    assert_eq(kana_hamiltonian_is_open(&h), 0, "a new energy closes it");
+    falling(&op);
+    ok(kana_hamiltonian_add_dissipator(&h, 0.8, &op), "decay");
+    ok(kana_hamiltonian_evolve_density(&out, &h, &rho, 2.0, 400), "for 2");
+    want = 0.5 * ganita_f64_exp_cr(-1.6);
+    assert_entry(kana_density_elements(&out), 2, 1, 1, want, 0.0, 0.00000000001, "|1⟩ by e^(-1.6)");
+    want = 0.5 * ganita_f64_exp_cr(-0.8);
+    assert_entry(kana_density_elements(&out), 2, 0, 1, want, 0.0, 0.00000000001, "the coherence by e^(-0.8)");
+    # Twice the steps is a sixteenth of the error: the method is of the fourth order.
+    ok(kana_hamiltonian_evolve_density(&out, &h, &rho, 2.0, 10), "in 10 steps");
+    var m: *f64 = kana_density_elements(&out);
+    var coarse: f64 = m[2] - want;
+    ok(kana_hamiltonian_evolve_density(&out, &h, &rho, 2.0, 20), "in 20");
+    m = kana_density_elements(&out);
+    var fine: f64 = m[2] - want;
+    assert_near(coarse / fine, 16.0, 1.0, "of the fourth order");
+    kana_operator_drop(&op);
+    kana_density_drop(&rho);
+    kana_density_drop(&out);
+    kana_hamiltonian_drop(&h);
+    return 0;
+}
+
+# d = dρ/dt by the equation as it is written, −i[H, ρ] + Σ γ (L ρ L† − ½ L†L ρ − ½ ρ L†L), for 4 × 4 matrices.
+fn literal(d: *f64, h: *f64, l1: *f64, g1: f64, l2: *f64, g2: f64, rho: *f64): i64 {
+    var a: f64[32];
+    var b: f64[32];
+    _kana_matmul(h, rho, 4, &a);
+    _kana_matmul(rho, h, 4, &b);
+    var k = 0;
+    while (k < 32) {
+        d[k] = a[k + 1] - b[k + 1];
+        d[k + 1] = b[k] - a[k];
+        k = k + 2;
+    }
+    var j = 0;
+    while (j < 2) {
+        var l: *f64 = l1;
+        var g: f64 = g1;
+        if (j == 1) {
+            l = l2;
+            g = g2;
+        }
+        var ld: f64[32];
+        var ldl: f64[32];
+        var t: f64[32];
+        var lrl: f64[32];
+        _kana_dagger(l, 4, &ld);
+        _kana_matmul(&ld, l, 4, &ldl);
+        _kana_matmul(l, rho, 4, &t);
+        _kana_matmul(&t, &ld, 4, &lrl);
+        _kana_matmul(&ldl, rho, 4, &a);
+        _kana_matmul(rho, &ldl, 4, &b);
+        k = 0;
+        while (k < 32) {
+            d[k] = d[k] + g * (lrl[k] - 0.5 * (a[k] + b[k]));
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+# Two qubits, a complex H and two dissipators, against the same steps of the equation as it is written.
+# rust src/dynamics.rs: test_lindblad_matches_literal_reference
+fn as_written() {
+    test_group("Lindblad's equation as it is written");
+    var h: KanaHamiltonian;
+    var op: KanaOperator;
+    var l1: KanaOperator;
+    var l2: KanaOperator;
+    var id: KanaOperator;
+    var rho: KanaDensityMatrix;
+    kana_hamiltonian_init(&h);
+    kana_operator_init(&op);
+    kana_operator_init(&l1);
+    kana_operator_init(&l2);
+    kana_operator_init(&id);
+    kana_density_init(&rho);
+    var m: *f64 = floats(32);
+    var k = 0;
+    while (k < 16) {
+        var r = k / 4;
+        var c = k & 3;
+        m[2 * k] = 0.1 * f64_from(r + c);
+        m[2 * k + 1] = 0.05 * f64_from(c - r);
+        if (r == c) { m[2 * k] = 0.3 * f64_from(r); }
+        k = k + 1;
+    }
+    ok(kana_operator_new(&op, 4, m, 16), "H");
+    ok(kana_hamiltonian_new(&h, &op), "as an energy");
+    ok(kana_operator_identity(&id, 2), "I");
+    falling(&l1);
+    ok(kana_operator_tensor_product(&l1, &l1, &id), "|0⟩⟨1| ⊗ I");
+    var n: *f64 = floats(8);
+    n[0] = 0.2;
+    n[1] = 0.1;
+    n[3] = 0.3;
+    n[4] = 0.5;
+    n[6] = -0.1;
+    ok(kana_operator_new(&l2, 2, n, 4), "a complex L");
+    ok(kana_operator_tensor_product(&l2, &id, &l2), "I ⊗ L");
+    ok(kana_hamiltonian_add_dissipator(&h, 0.2, &l1), "the one at 0.2");
+    ok(kana_hamiltonian_add_dissipator(&h, 0.05, &l2), "the other at 0.05");
+    var psi: f64[8];
+    memset(&psi, 0, 64);
+    psi[0] = 0.5;
+    psi[3] = 0.5;
+    psi[4] = 0.5;
+    psi[6] = -0.5;
+    ok(kana_density_from_pure_state(&rho, &psi, 4), "a pure state");
+    var cur: f64[32];
+    var input: f64[32];
+    var d: f64[128];
+    memcpy(&cur, kana_density_elements(&rho), 256);
+    var dt: f64 = 1.0 / 50.0;
+    var step = 0;
+    while (step < 50) {
+        var stage = 0;
+        while (stage < 4) {
+            var w: f64 = 0.5 * dt;
+            if (stage == 3) { w = dt; }
+            k = 0;
+            while (k < 32) {
+                input[k] = cur[k];
+                if (stage > 0) { input[k] = cur[k] + w * d[32 * stage - 32 + k]; }
+                k = k + 1;
+            }
+            literal(&d + 256 * stage, m, kana_operator_elements(&l1), 0.2, kana_operator_elements(&l2), 0.05, &input);
+            stage = stage + 1;
+        }
+        k = 0;
+        while (k < 32) {
+            cur[k] = cur[k] + dt / 6.0 * (d[k] + 2.0 * d[32 + k] + 2.0 * d[64 + k] + d[96 + k]);
+            k = k + 1;
+        }
+        step = step + 1;
+    }
+    ok(kana_hamiltonian_evolve_density(&rho, &h, &rho, 1.0, 50), "for 1 in 50 steps, in place");
+    assert_near_all(kana_density_elements(&rho), &cur, 32, 0.000000000000003, "are the same");
+    var tr: KanaComplex;
+    kana_density_trace(&tr, &rho);
+    assert_near(tr.re, 1.0, 0.000000000000005, "of trace 1");
+    ok(kana_density_validate(&rho), "and a state");
+    kana_operator_drop(&op);
+    kana_operator_drop(&l1);
+    kana_operator_drop(&l2);
+    kana_operator_drop(&id);
+    kana_density_drop(&rho);
+    kana_hamiltonian_drop(&h);
+    return 0;
+}
+
+# What an evolution refuses.
+# rust src/dynamics.rs: test_evolve_density_validates_inputs
+fn checked() {
+    test_group("what is refused");
+    var h: KanaHamiltonian;
+    var op: KanaOperator;
+    var rho: KanaDensityMatrix;
+    var err: KanaError;
+    kana_hamiltonian_init(&h);
+    kana_operator_init(&op);
+    kana_density_init(&rho);
+    kana_error_init(&err);
+    ok(kana_tomography_single_qubit(&rho, 0.0, 0.0, 1.0), "|0⟩");
+    pauli(&h, 2);
+    refused(kana_hamiltonian_evolve_density(&rho, &h, &rho, 1.0, 0, &err), KANA_ERR_INVALID_PARAMETER, "no step");
+    assert_streq(text_of(&err), "invalid parameter: steps must be > 0", "... says so");
+    refused(kana_hamiltonian_evolve_density(&rho, &h, &rho, 1.0, -5), KANA_ERR_INVALID_PARAMETER, "fewer than none");
+    refused(kana_hamiltonian_evolve_density(&rho, &h, &rho, F64_INFINITY, 10), KANA_ERR_INVALID_PARAMETER, "for ever");
+    ok(kana_operator_identity(&op, 4), "a 4 × 4");
+    ok(kana_hamiltonian_add_dissipator(&h, 1.0, &op), "is taken");
+    refused(kana_hamiltonian_evolve_density(&rho, &h, &rho, 0.1, 1), KANA_ERR_DIMENSION_MISMATCH, "but not used");
+    pauli(&h, 2);
+    ok(kana_operator_pauli_x(&op), "X");
+    ok(kana_hamiltonian_add_dissipator(&h, -0.1, &op), "at a rate of -0.1");
+    refused(kana_hamiltonian_evolve_density(&rho, &h, &rho, 0.1, 1, &err), KANA_ERR_INVALID_PARAMETER, "is refused");
+    assert_streq(text_of(&err),
+      "invalid parameter: dissipator 0 has rate -0.1; rates must be finite and ≥ 0", "... by number");
+    # An unstable step runs away, and what it runs to is no state.
+    pauli(&h, 2);
+    ok(kana_hamiltonian_add_dissipator(&h, 1000000.0, &op), "at a rate of 1e6");
+    refused(kana_hamiltonian_evolve_density(&rho, &h, &rho, 1000.0, 100), KANA_ERR_INVALID_PARAMETER, "runs away");
+    assert_entry(kana_density_elements(&rho), 2, 0, 0, 1.0, 0.0, 0.0, "and the state is as it was");
+    kana_error_drop(&err);
+    kana_operator_drop(&op);
+    kana_density_drop(&rho);
+    kana_hamiltonian_drop(&h);
+    return 0;
+}
+
+# Expectation values.
+# rust src/dynamics.rs: test_expectation_value_z, test_expectation_value_x_plus
+fn expectations() {
+    test_group("expectation values");
+    var op: KanaOperator;
+    var rho: KanaDensityMatrix;
+    var z: KanaComplex;
+    kana_operator_init(&op);
+    kana_density_init(&rho);
+    ok(kana_tomography_single_qubit(&rho, 0.25, -0.5, 0.75), "a qubit at (0.25, -0.5, 0.75)");
+    ok(kana_operator_pauli_x(&op), "X");
+    ok(kana_expectation_value(&z, &op, &rho), "⟨X⟩");
+    assert(z.re == 0.25 && z.im == 0.0, "0.25");
+    ok(kana_operator_pauli_y(&op), "Y");
+    ok(kana_expectation_value(&z, &op, &rho), "⟨Y⟩");
+    assert(z.re == -0.5 && z.im == 0.0, "-0.5");
+    ok(kana_operator_pauli_z(&op), "Z");
+    ok(kana_expectation_value(&z, &op, &rho), "⟨Z⟩");
+    assert(z.re == 0.75 && z.im == 0.0, "0.75");
+    ok(kana_operator_cnot(&op), "a CNOT");
+    refused(kana_expectation_value(&z, &op, &rho), KANA_ERR_DIMENSION_MISMATCH, "has none in one qubit");
+    kana_operator_drop(&op);
+    kana_density_drop(&rho);
+    return 0;
+}
+
+# A copy is its own, and a refused allocation leaves what was there.
+fn owned() {
+    test_group("what a Hamiltonian owns");
+    var h: KanaHamiltonian;
+    var copy: KanaHamiltonian;
+    var op: KanaOperator;
+    kana_hamiltonian_init(&h);
+    kana_hamiltonian_init(&copy);
+    kana_operator_init(&op);
+    pauli(&h, 0);
+    falling(&op);
+    ok(kana_hamiltonian_add_dissipator(&h, 0.5, &op), "opened");
+    ok(kana_hamiltonian_clone(&copy, &h), "a copy");
+    kana_hamiltonian_drop(&h);
+    assert(kana_hamiltonian_is_open(&copy) == 1 && kana_hamiltonian_dim(&copy) == 2, "outlives it");
+    var grants = 0;
+    while (grants < 3) {
+        kana_hamiltonian_init(&h, fail_after_n_allocs(grants));
+        var e = kana_hamiltonian_clone(&h, &copy);
+        refused(e, KANA_ERR_OUT_OF_MEMORY, "no memory for a copy");
+        assert_eq(kana_hamiltonian_dim(&h), 0, "... and none made");
+        grants = grants + 1;
+    }
+    kana_operator_drop(&op);
+    kana_hamiltonian_drop(&copy);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    closed();
+    losing();
+    open();
+    as_written();
+    checked();
+    expectations();
+    owned();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1,93 +1,68 @@
 # Kana — Architecture Overview
 
-## Module Tree
+## Modules
+
+No file in `src/` includes another: the order is `[lib] modules` in `cyrius.cyml`, and each stands on those above it.
 
 ```
-kana/
-  state        — StateVector, measurement, Bloch sphere, Born sampling
-  operator     — Operator, gates (Pauli, rotation, controlled), decompositions (ZYZ, KAK)
-                 SparseOperator (COO format)
-  entanglement — DensityMatrix, Bell states, entanglement measures (negativity, concurrence,
-                 mutual information), noise channels (Kraus, depolarizing, damping),
-                 Schmidt decomposition, tomography, Choi matrix, fidelity metrics
-  circuit      — Circuit, Gate, direct statevector simulation,
-                 optimization (fusion, operator-checked cancellation), algorithms
-                 (Grover, QFT, VQE), OpenQASM 2.0 export, text visualization
-  safe         — QuantumBuilder, Qubit (move-only), ClassicalBit — compile-time no-cloning
-  dynamics     — Hamiltonian, Schrodinger evolution, Lindblad master equation (RK4),
-                 expectation values
-  bridge       — Hisab interop (Complex, ComplexMatrix conversions, kronecker, eigenvalues,
-                 matrix_exp, commutator, anticommutator)
-  parallel     — Rayon-parallelized gate application and sampling
-  error        — KanaError (7 variants, non-exhaustive); traced constructors
-  kernels      — (private) 1/2/3-qubit statevector kernels shared by circuit,
-                 measurement and parallel
-  linalg       — (private) complex matmul, determinant, cyclic complex Jacobi
-                 eigen-solver, one-sided Jacobi singular values
-  logging      — Structured tracing via KANA_LOG
-  ai           — Daimon/hoosh client (feature-gated)
+constants     tolerances and limits
+mathx         the correctly rounded functions, through ganita, and Rust's float rules
+owned         KanaBuf: owned, growable memory, and regions that are given back at once
+error         KanaError: a code, and the text
+logging       KANA_LOG, spans and events            (compiled with -D KANA_LOGGING)
+json          the parts every codec is made of
+linalg        products, the complex Jacobi eigen-solver, singular values, the determinant
+kernels       a gate on the amplitudes of a register
+state         KanaStateVector: products, measurement, the Bloch sphere
+operator      KanaOperator: gates, algebra, ZYZ and KAK; KanaSparseOperator
+entanglement  KanaDensityMatrix: measures, distances, tomography; KanaNoiseChannel
+dynamics      KanaHamiltonian: Schrödinger's and Lindblad's equations
+circuit       KanaCircuit: gates, algorithms, the optimizer, running, OpenQASM, diagrams
+safe          KanaQuantumBuilder: circuits through handles that are used once
+--------------------------------------------------------------------------------------
+parallel      gates and samples on threads          (dist/kana-parallel.cyr, with `thread`)
+ai            registration with daimon              (dist/kana-ai.cyr, with `sandhi`)
 ```
 
-## Feature Flags
+1.1.1's `bridge`, the conversions to hisab's types, is held until after the port ([ADR 0004](../adr/0004-cyrius-port-rust-spec-accuracy-reference.md)).
 
-| Feature | Default | Implies | Description |
-|---------|---------|---------|-------------|
-| `state` | Yes | — | State vectors, measurement, Bloch sphere |
-| `operator` | Yes | `state` | Quantum operators, gates, decompositions |
-| `entanglement` | Yes | `state` | Density matrices, noise, entanglement measures |
-| `circuit` | Yes | `state`, `operator` | Circuits, algorithms, safe builder |
-| `hisab-bridge` | No | — | Hisab linear algebra interop |
-| `parallel` | No | — | Rayon parallelism for large systems (module needs `operator`) |
-| `ai` | No | — | Daimon/hoosh client |
-| `logging` | No | — | Structured tracing |
-| `full` | No | all | Everything |
+## Rules that every function keeps
 
-## Design Principles
+- **A fallible function returns a code**, `KANA_ERR_NONE` when it succeeded. Its last argument, which may be left out, is a `*KanaError`
+  for the values and the text.
+- **An `out` record is initialised before** (`kana_state_init` and the like), because a local record starts with whatever the stack held.
+  On success what it held is freed and replaced; on failure it is as it was. So it may be one of the operands.
+- **A record owns its memory**, and gives it back to the allocator it came from: the freelist, or one that its `_init` was given.
+- **No function aborts.** A refused allocation is `KANA_ERR_OUT_OF_MEMORY`.
 
-- **Direct statevector simulation**: Gates applied directly to amplitudes via bit-indexed pairs — O(2^n) per gate, not O(4^n) matrix expansion
-- **Compile-time no-cloning**: `safe::Qubit` is move-only; rustc enforces the no-cloning theorem
-- **Own the stack**: Complex arithmetic inline, Jacobi eigen-solver and SVD self-contained (`linalg`), hisab optional via bridge
-- **Feature isolation**: Modules compile independently; `circuit` does not require `entanglement`. CI runs clippy on each feature set.
-- **Numerical discipline**: NORM_TOLERANCE constant, periodic renormalization, RK4 for Lindblad, cyclic complex Jacobi for Hermitian eigenvalues (ADR-003), scaling-and-squaring for e^(−iHt)
-- **Validated boundaries**: every public constructor and every `Deserialize` impl rejects non-finite values and inconsistent shapes; errors are emitted as `tracing` events
+## Data
 
-## Data Flow
+A complex number is two f64s, the real part first; a vector or a matrix, row by row, is an array of them. Qubit 0 is the most significant
+bit of a basis index: of two qubits, index 1 is |01⟩.
 
-```
-User code
-  |
-  v
-QuantumBuilder (safe) ──or──> Circuit (index-based)
-  |                              |
-  v                              v
-Circuit                    execute_on / execute_with_measurement
-  |                              |
-  v                              v
-Circuit::apply_gate ───────> StateVector (amplitudes modified in-place)
-  |                              |
-  kernels:                       |
-  1q: split at the target bit,   |
-      two lanes in lockstep      |
-  2q/3q: enumerate 2^(n-k)       |
-      groups by zero-bit         |
-      insertion (branch-free)    |
-  |                              v
-  +──> parallel module ───> rayon over independent chunks (index insertion
-                            per chunk); lane splitting only when a target is a
-                            high qubit (if dim >= 1024 and feature enabled)
-```
+## How a gate is applied
 
-## Consumer Mapping
+Group g of an n-qubit register is the 2^k amplitudes whose index is g with the k targets' bits put in. `_kana_plan` looks at the gate's
+matrix once:
 
-| Consumer | Uses |
-|----------|------|
-| joshua | Quantum simulation mode, agent quantum states |
-| kiran | Quantum-aware game mechanics (via joshua) |
+- a gate on one qubit, and every controlled gate, SWAP, Toffoli and Fredkin, changes at most **two** amplitudes of a group: a 2 × 2 matrix
+  on that pair. Neighbouring groups are neighbours in memory, so a run of them is two lanes walked together. There is a loop for any
+  matrix, for a real one, for a diagonal one and for the exchange;
+- any other gate is kept as its rows that are not the identity's, and their entries that are not 0.
+
+Up to five qubits the search is left out. `parallel` gives each thread a range of groups: no two have an amplitude in common, so the
+result is the same to the last bit.
+
+## Threads
+
+Without `KANA_LOGGING` the core has no state of its own: threads may use it freely on records of their own, and read one record
+together. Two must not use one record while either writes it. sakshi's spans are one stack for the process, so a program that defines
+`KANA_LOGGING` calls kana from one thread at a time. Set `kana_parallel_set_threads` before starting threads.
 
 ## Boundaries
 
-| Domain | Owned by | NOT kana |
-|--------|----------|----------|
-| Complex linear algebra | hisab | kana uses via bridge |
-| Quantum simulation scheduling | joshua | kana provides primitives |
-| Quantum chemistry | future crate | kana is general QM |
+| Domain | Whose | Not kana's |
+|---|---|---|
+| General linear algebra | hisab, ganita | kana has the few kernels its functions stand on |
+| Scheduling of simulations | joshua | kana gives the primitives |
+| Quantum chemistry | a library to come | kana is general quantum mechanics |

@@ -1,0 +1,91 @@
+# mathx.cyr — the primitives every formula goes through: correctly rounded transcendentals, and Rust's float rules.
+# own: Rust's std has them, not 1.1.1's text
+#
+# kana calls these and never the compiler's sin, cos, exp and ln builtins, which are neither correctly rounded nor the
+# same on every target. Each transcendental wraps one function of ganita's correctly rounded tier, so a change of
+# provider is this file. `f64_sqrt`, `f64_ceil` and `f64_abs` are called as they are: the hardware's are exact or
+# rounded once.
+
+# (sin x, cos x), each correctly rounded.
+#must_use
+fn _kana_sin_cos(x: f64): (f64, f64) {
+    return ganita_f64_sincos_cr(x);
+}
+
+# The angle of the point (x, y) in [−π, π], correctly rounded.
+#must_use
+fn _kana_atan2(y: f64, x: f64): f64 {
+    return ganita_f64_atan2_cr(y, x);
+}
+
+# √(x² + y²), correctly rounded, with no overflow or underflow on the way.
+#must_use
+fn _kana_hypot(x: f64, y: f64): f64 {
+    return ganita_f64_hypot_cr(x, y);
+}
+
+# The base-2 logarithm, correctly rounded.
+#must_use
+fn _kana_log2(x: f64): f64 {
+    return ganita_f64_log2_cr(x);
+}
+
+# ln(1 + x), correctly rounded, with no cancellation near 0.
+#must_use
+fn _kana_log1p(x: f64): f64 {
+    return ganita_f64_log1p_cr(x);
+}
+
+# 2^-k, exactly, for k ≥ 0. Below the smallest f64 it is 0.
+#must_use
+#pure
+fn _kana_half_pow(k): f64 {
+    var bits = 0;
+    if (k <= 1022) {
+        bits = (1023 - k) << 52;
+    } elif (k <= 1074) {
+        bits = 1 << (1074 - k);
+    }
+    return load64(&bits);
+}
+
+# The larger of a and b: Rust's `a.max(b)`. A NaN operand is ignored.
+#must_use
+#pure
+fn _kana_max(a: f64, b: f64): f64 {
+    if (b != b) { return a; }
+    if (a > b) { return a; }
+    return b;
+}
+
+# x held to [lo, hi]. A NaN passes through.
+#must_use
+#pure
+fn _kana_clamp(x: f64, lo: f64, hi: f64): f64 {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+# |x| with the sign of y, a zero's too.
+#must_use
+#pure
+fn _kana_copysign(x: f64, y: f64): f64 {
+    var r: f64 = f64_copysign(x, y);
+    return r;
+}
+
+# The integer nearest to x, a half going away from zero: Rust's `x.round()`.
+#must_use
+#pure
+fn _kana_round(x: f64): f64 {
+    var r: f64 = f64_round_ties_away(x);
+    return r;
+}
+
+# 1 when both x and y are neither infinite nor a NaN.
+#must_use
+#pure
+fn _kana_finite2(x: f64, y: f64): i64 {
+    return f64_is_finite(x) == 1 && f64_is_finite(y) == 1;
+}

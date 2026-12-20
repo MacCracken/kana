@@ -1,0 +1,70 @@
+# evolution.cyr — a spin that turns, by Schrödinger's equation, and one that loses its coherence, by Lindblad's.
+
+include "dist/kana.cyr"
+include "docs/examples/print.cyr"
+
+# Runs the example.
+fn main(): i64 {
+    alloc_init();
+    var err: KanaError;
+    var z: KanaOperator;
+    var h: KanaHamiltonian;
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var rho: KanaDensityMatrix;
+    var out: KanaDensityMatrix;
+    kana_error_init(&err);
+    kana_operator_init(&z);
+    kana_hamiltonian_init(&h);
+    kana_state_init(&s);
+    kana_state_init(&t);
+    kana_density_init(&rho);
+    kana_density_init(&out);
+
+    check(kana_operator_pauli_z(&z, &err), &err);
+    check(kana_hamiltonian_new(&h, &z, &err), &err);
+    check(kana_state_plus(&s, &err), &err);
+    var k = 1;
+    while (k <= 4) {
+        var at: f64 = 0.5 * f64_from(k);
+        var v: KanaBlochVector;
+        check(kana_hamiltonian_evolve_state(&t, &h, &s, at, &err), &err);
+        check(kana_state_bloch_vector(&v, &t, &err), &err);
+        say("t = ");
+        say_fixed(at, 1);
+        say(": (");
+        say_fixed(v.x, 4);
+        say(", ");
+        say_fixed(v.y, 4);
+        say(", ");
+        say_fixed(v.z, 4);
+        println(")");
+        k = k + 1;
+    }
+
+    check(kana_hamiltonian_add_dissipator(&h, 0.5, &z, &err), &err);
+    check(kana_tomography_single_qubit(&rho, 1.0, 0.0, 0.0, &err), &err);
+    k = 1;
+    while (k <= 4) {
+        var c: KanaComplex;
+        check(kana_hamiltonian_evolve_density(&out, &h, &rho, f64_from(k), 100 * k, &err), &err);
+        kana_density_element(&c, &out, 0, 1);
+        say("t = ");
+        print_num(k);
+        say(": coherence ");
+        say_fixed(f64_sqrt(c.re * c.re + c.im * c.im), 4);
+        say_line(", purity ", kana_density_purity(&out));
+        k = k + 1;
+    }
+    kana_operator_drop(&z);
+    kana_hamiltonian_drop(&h);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    kana_density_drop(&rho);
+    kana_density_drop(&out);
+    kana_error_drop(&err);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

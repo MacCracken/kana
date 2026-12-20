@@ -2,59 +2,58 @@
 
 > Sanskrit: कण (kana) — particle, atom
 
-Quantum mechanics simulation for the AGNOS ecosystem. State vectors, Hilbert spaces, unitary operators, entanglement, and quantum circuit primitives.
-
-Built on [hisab](https://crates.io/crates/hisab) for complex linear algebra and tensor products.
+Quantum mechanics simulation for the AGNOS ecosystem, in [Cyrius](https://github.com/MacCracken/cyrius): state vectors, operators, entanglement,
+circuits, noise and time evolution, on the language's standard library alone.
 
 ## Quick Start
 
-```rust
-use kana::state::StateVector;
-use kana::operator::Operator;
-use kana::entanglement;
+```cyrius
+include "dist/kana.cyr"
 
-// Create |0⟩ and apply Hadamard
-let zero = StateVector::zero(1);
-let h = Operator::hadamard();
-let plus = h.apply(&zero).unwrap();
-assert!((plus.probability(0).unwrap() - 0.5).abs() < 1e-10);
-
-// Bell state entanglement
-let bell = entanglement::bell_phi_plus();
-let c = entanglement::concurrence_pure(&bell);
-assert!((c - 1.0).abs() < 1e-10); // maximally entangled
+fn main(): i64 {
+    alloc_init();
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    kana_circuit_init(&c, 2);
+    kana_state_init(&s);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_cnot(&c, 0, 1);
+    kana_circuit_execute(&s, &c);                                        # (|00⟩ + |11⟩)/√2
+    var e: f64 = kana_concurrence_pure(kana_state_amplitudes(&s), 4);    # 1: as entangled as can be
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    return 0;
+}
 ```
 
-## Features
+[Getting started](docs/guides/getting-started.md) has the rest, and [`docs/examples/`](docs/examples/) whole programs.
 
-| Feature | Default | Description |
-|---------|---------|-------------|
-| `state` | Yes | State vectors, measurement, sampling, Bloch sphere |
-| `operator` | Yes | Unitary operators, gates, ZYZ/KAK analysis, sparse operators |
-| `entanglement` | Yes | Density matrices, entanglement measures, noise channels, fidelity |
-| `circuit` | Yes | Circuits, algorithms (Grover, QFT, VQE), OpenQASM 2.0 export, safe builder |
-| `hisab-bridge` | No | Conversions to/from hisab `ComplexMatrix` |
-| `parallel` | No | Rayon kernels for large statevectors (≥ 10 qubits) |
-| `ai` | No | Daimon/hoosh AI integration |
-| `logging` | No | Structured logging via `KANA_LOG` |
-| `full` | No | All of the above |
+## What it has
 
-## Architecture
+| | |
+|---|---|
+| **States** | products, Born-rule measurement in any basis, sampling, the Bloch sphere |
+| **Operators** | the standard gates, ZYZ angles, KAK (Weyl) coordinates and CNOT counts, sparse operators |
+| **Entanglement** | density matrices, entropy, fidelity, trace distance, negativity, mutual information, Schmidt coefficients, tomography |
+| **Noise** | Kraus channels, depolarizing, amplitude and phase damping, Choi matrices, process fidelity |
+| **Circuits** | up to 28 qubits, an optimizer, Deutsch–Jozsa, Grover, the Fourier transform, an ansatz, OpenQASM 2.0, diagrams |
+| **Dynamics** | e^(−iHt), and Lindblad's equation |
+| **A safe builder** | qubit handles that a gate uses up: no qubit is cloned |
+| **JSON** | for every type, as the Rust crate 1.x wrote it |
 
-```
-kana
-├── state         — StateVector, measurement, sampling, Bloch sphere
-├── operator      — Operator, gates, ZYZ/KAK, SparseOperator
-├── entanglement  — DensityMatrix, Bell states, measures, noise channels
-├── circuit       — Circuit, Gate, execution, optimization, QASM export
-├── safe          — QuantumBuilder (compile-time no-cloning)
-├── dynamics      — Hamiltonian, Schrödinger and Lindblad evolution
-├── bridge        — hisab interop (optional)
-├── parallel      — rayon kernels (optional)
-├── error         — KanaError
-├── ai            — DaimonClient (optional)
-└── logging       — Structured logging (optional)
-```
+Two bundles more, for programs that want them: `dist/kana-parallel.cyr` puts large registers on threads, and `dist/kana-ai.cyr` registers with
+daimon.
+
+## Accuracy
+
+Every numeric function is held to its exact value, worked out in 256-bit arithmetic from its definition: 1,973 calls of 24 functions, each within
+16 units of what its input determines, and 93 % within one. Results are the same **to the last bit** on x86_64 Linux, x86_64 Windows and aarch64.
+[How](docs/adr/0005-truth-gate.md).
+
+## From the Rust crate
+
+Kana was a Rust crate up to 1.1.1, which stays on crates.io. [Migration](docs/guides/migration-2.0.md), [what changed](docs/adr/0006-port-api-divergences.md),
+and [what it costs](docs/benchmarks-rust-v-cyrius.md). The conversions to hisab's types are still to come.
 
 ## Consumers
 
@@ -64,11 +63,9 @@ kana
 ## Building
 
 ```bash
-cargo build                    # default features
-cargo build --all-features     # everything
-cargo test --all-features      # full test suite
-make check                     # fmt + clippy + test + audit
-make bench                     # criterion benchmarks with history
+cyrius deps                   # vendors the standard library's modules
+cyrius test                   # see docs/guides/testing.md for the corpus that the truth gate reads
+bash scripts/gates.sh         # every check, on three targets
 ```
 
 ## License

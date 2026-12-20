@@ -1,0 +1,402 @@
+# kana.bcyr — the twins of 1.1.1's criterion benches, with their inputs. The Rust column is
+# docs/benchmarks-rust-v-cyrius.md's.
+#
+# Each result goes to a record that is used again: making it frees the last one and allocates the next, as a Rust call
+# and its drop do. The least of the windows is the figure to read on a busy host.
+
+include "tests/library.cyr"
+
+const WINDOWS = 15;
+
+# The records the benches use, by number.
+var states: i64[50];                 # KanaStateVectors, 5 words each
+var ops: i64[50];                    # KanaOperators, 5
+var rhos: i64[50];                   # KanaDensityMatrices, 5
+var chans: i64[18];                  # KanaNoiseChannels, 6
+var circs: i64[80];                  # KanaCircuits, 5
+var hams: i64[27];                   # KanaHamiltonians, 9
+var buf: i64[4];                     # a KanaBuf
+var found: i64[1];
+var bell: f64[8];
+var swapped = 0;                     # 1,024 amplitudes with two exchanged
+var rs = 0;                          # 1,000 random numbers
+var sink = 0;
+
+# State number k.
+fn st(k): *KanaStateVector {
+    return &states + 40 * k;
+}
+
+# Operator number k.
+fn op(k): *KanaOperator {
+    return &ops + 40 * k;
+}
+
+# Density matrix number k.
+fn rho(k): *KanaDensityMatrix {
+    return &rhos + 40 * k;
+}
+
+# Channel number k.
+fn ch(k): *KanaNoiseChannel {
+    return &chans + 48 * k;
+}
+
+# Circuit number k.
+fn ci(k): *KanaCircuit {
+    return &circs + 40 * k;
+}
+
+# Hamiltonian number k.
+fn ham(k): *KanaHamiltonian {
+    return &hams + 72 * k;
+}
+
+# The oracle of the Grover bench: it marks |11⟩.
+fn marks(ctx, call: *KanaOracleCall): i64 {
+    return kana_circuit_cz(call.circuit, 0, 1);
+}
+
+# Makes circuit k a layer of H on n qubits.
+fn h_layer(k, n): i64 {
+    kana_circuit_init(ci(k), n);
+    var q = 0;
+    while (q < n) { kana_circuit_hadamard(ci(k), q); q = q + 1; }
+    return 0;
+}
+
+# Makes density matrix k 0.7 |ψ⟩⟨ψ| + 0.3 I/d, ψ being the transform of |5⟩ of n qubits.
+fn mixed(k, n): i64 {
+    var d = 1 << n;
+    kana_circuit_qft(ci(15), n);
+    _kana_state_basis(st(9), n, 5 % d, 0);
+    kana_circuit_execute_on(st(9), ci(15), st(9));
+    kana_density_from_pure_state(rho(k), kana_state_amplitudes(st(9)), d);
+    var m: *f64 = kana_density_elements(rho(k));
+    var i = 0;
+    while (i < 2 * d * d) { m[i] = 0.7 * m[i]; i = i + 1; }
+    i = 0;
+    while (i < d) {
+        m[2 * (i * d + i)] = m[2 * (i * d + i)] + 0.3 / f64_from(d);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Makes every record and every input.
+fn setup(): i64 {
+    var k = 0;
+    while (k < 10) {
+        kana_state_init(st(k));
+        kana_operator_init(op(k));
+        kana_density_init(rho(k));
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 3) { kana_channel_init(ch(k)); kana_hamiltonian_init(ham(k)); k = k + 1; }
+    kana_buf_init(&buf);
+    kana_circuit_init(ci(15));
+    kana_state_zero(st(0), 1);
+    kana_state_one(st(1));
+    kana_state_zero(st(2), 4);
+    kana_state_plus(st(3));
+    kana_bell_phi_plus(&bell);
+    kana_state_new(st(4), &bell, 4);
+    kana_state_zero(st(5), 2);
+    kana_operator_hadamard(op(0));
+    kana_operator_pauli_x(op(1));
+    kana_operator_pauli_y(op(2));
+    kana_operator_identity(op(3), 2);
+    kana_operator_cnot(op(4));
+    kana_operator_rx(op(5), 0.5);
+    kana_density_from_pure_state(rho(0), &bell, 4);
+    kana_density_partial_trace_b(rho(1), rho(0), 2, 2);
+    kana_tomography_single_qubit(rho(2), 0.0, 0.0, 1.0);
+    kana_channel_depolarizing(ch(0), 0.1);
+    kana_channel_amplitude_damping(ch(1), 0.1);
+    kana_channel_phase_damping(ch(2), 0.1);
+    mixed(3, 4);
+    mixed(4, 6);
+    mixed(5, 2);
+    circuits();
+    two_sides();
+    evolutions();
+    rs = alloc(8000);
+    k = 0;
+    while (k < 1000) { store64(rs + 8 * k, (f64_from(k) + 0.5) / 1000.0); k = k + 1; }
+    return 0;
+}
+
+# The circuits.
+fn circuits(): i64 {
+    h_layer(0, 1);
+    kana_circuit_init(ci(1), 2);
+    kana_circuit_hadamard(ci(1), 0);
+    kana_circuit_pauli_x(ci(1), 1);
+    kana_circuit_init(ci(2), 3);
+    kana_circuit_hadamard(ci(2), 0);
+    kana_circuit_pauli_x(ci(2), 1);
+    kana_circuit_pauli_z(ci(2), 2);
+    kana_circuit_init(ci(3), 2);
+    kana_circuit_hadamard(ci(3), 0);
+    kana_circuit_cnot(ci(3), 0, 1);
+    kana_circuit_init(ci(4), 3);
+    kana_circuit_hadamard(ci(4), 0);
+    kana_circuit_cnot(ci(4), 0, 2);
+    kana_circuit_init(ci(5));
+    kana_circuit_qft(ci(5), 3);
+    kana_circuit_init(ci(6), 3);
+    kana_circuit_toffoli(ci(6), 0, 1, 2);
+    kana_circuit_init(ci(7), 1);
+    var k = 0;
+    while (k < 10) { kana_circuit_hadamard(ci(7), 0); k = k + 1; }
+    kana_circuit_init(ci(8));
+    kana_circuit_optimize(ci(8), ci(7));
+    kana_circuit_init(ci(9));
+    kana_circuit_grover(ci(9), 2, 1, &marks, 0);
+    var p: f64[4];
+    k = 0;
+    while (k < 4) { p[k] = 0.1; k = k + 1; }
+    kana_circuit_init(ci(10));
+    kana_circuit_vqe_ansatz(ci(10), 2, 1, &p, 4);
+    h_layer(11, 9);
+    h_layer(12, 16);
+    h_layer(13, 16);
+    k = 0;
+    while (k < 15) { kana_circuit_cnot(ci(13), k, k + 1); k = k + 1; }
+    h_layer(14, 12);
+    k = 0;
+    while (k < 10) { kana_circuit_toffoli(ci(14), k, k + 1, k + 2); k = k + 1; }
+    return kana_circuit_qft(ci(15), 10);
+}
+
+# The second state of the fidelity bench, the state of ten qubits that is measured, and the one that is taken apart.
+fn two_sides(): i64 {
+    var a: f64[4];
+    a[0] = 0.6;
+    a[1] = 0.0;
+    a[2] = 0.0;
+    a[3] = 0.8;
+    kana_channel_init(ch(0));
+    kana_channel_depolarizing(ch(0), 0.3);
+    kana_density_from_pure_state(rho(6), &a, 2);
+    kana_channel_apply(rho(6), ch(0), rho(6));
+    kana_channel_depolarizing(ch(0), 0.1);
+    kana_operator_new(op(6), 2, kana_density_elements(rho(6)), 4);
+    kana_tomography_single_qubit(rho(6), 0.0, 0.0, 0.0);
+    kana_operator_new(op(7), 2, kana_density_elements(rho(6)), 4);
+    kana_operator_tensor_product(op(6), op(6), op(7));
+    kana_density_new(rho(6), 4, kana_operator_elements(op(6)), 16);
+    kana_circuit_execute(st(9), ci(15));
+    swapped = alloc(16384);
+    memcpy(swapped, kana_state_amplitudes(st(9)), 16384);
+    var one: f64[2];
+    memcpy(&one, swapped + 16, 16);
+    memcpy(swapped + 16, swapped + 512, 16);
+    memcpy(swapped + 512, &one, 16);
+    var c: KanaCircuit;
+    kana_circuit_init(&c, 10);
+    var q = 0;
+    while (q < 10) { kana_circuit_hadamard(&c, q); q = q + 1; }
+    kana_circuit_execute(st(6), &c);
+    return kana_circuit_drop(&c);
+}
+
+# The Hamiltonians: Z ⊗ I + X ⊗ X/2, the same with decay on the first qubit, and X ⊗ X ⊗ X with dephasing on all three.
+fn evolutions(): i64 {
+    kana_operator_pauli_z(op(8));
+    kana_operator_tensor_product(op(6), op(8), op(3));
+    kana_operator_tensor_product(op(7), op(1), op(1));
+    var a: *f64 = kana_operator_elements(op(6));
+    var b: *f64 = kana_operator_elements(op(7));
+    var k = 0;
+    while (k < 32) { a[k] = a[k] + 0.5 * b[k]; k = k + 1; }
+    kana_hamiltonian_new(ham(0), op(6));
+    kana_hamiltonian_new(ham(1), op(6));
+    var m: f64[8];
+    memset(&m, 0, 64);
+    m[2] = 1.0;
+    kana_operator_new(op(6), 2, &m, 4);
+    kana_operator_tensor_product(op(6), op(6), op(3));
+    kana_hamiltonian_add_dissipator(ham(1), 0.1, op(6));
+    var half: f64[8];
+    memset(&half, 0, 64);
+    k = 0;
+    while (k < 4) { half[2 * k] = 0.5; k = k + 1; }
+    kana_density_from_pure_state(rho(7), &half, 4);
+    kana_operator_tensor_product(op(7), op(7), op(1));
+    kana_hamiltonian_new(ham(2), op(7));
+    k = 0;
+    while (k < 3) {
+        kana_operator_identity(op(6), 1 << k);
+        kana_operator_tensor_product(op(6), op(6), op(8));
+        kana_operator_identity(op(7), 4 >> k);
+        kana_operator_tensor_product(op(6), op(6), op(7));
+        kana_hamiltonian_add_dissipator(ham(2), 0.05, op(6));
+        k = k + 1;
+    }
+    var g: f64[16];
+    memset(&g, 0, 128);
+    g[0] = 0.7071067811865476;
+    g[14] = 0.7071067811865476;
+    return kana_density_from_pure_state(rho(8), &g, 8);
+}
+
+# The states' and operators' benches, 0 to 23 but for 0, the loop's floor.
+fn small(which): i64 {
+    var z: KanaComplex;
+    var v: KanaBlochVector;
+    var r: *f64 = _kana_f64s(rs);
+    if (which == 0) { return 0; }
+    if (which == 1) { return kana_state_zero(st(7), 1); }
+    if (which == 2) { return kana_state_zero(st(7), 4); }
+    if (which == 3) { return kana_state_zero(st(7), 8); }
+    if (which == 4) { return kana_state_plus(st(7)); }
+    if (which == 5) { return kana_state_inner_product(&z, st(0), st(1)) + load64(&z); }
+    if (which == 6) { return kana_state_probabilities(&buf, st(2)); }
+    if (which == 7) { return kana_state_tensor_product(st(7), st(0), st(1)); }
+    if (which == 8) { return kana_operator_hadamard(op(9)); }
+    if (which == 9) { return kana_operator_apply(st(7), op(0), st(0)); }
+    if (which == 10) { return kana_operator_multiply(op(9), op(1), op(2)); }
+    if (which == 11) { return kana_operator_dagger(op(9), op(0)); }
+    if (which == 12) { return kana_operator_tensor_product(op(9), op(1), op(3)); }
+    if (which == 13) { return kana_operator_cnot(op(9)); }
+    if (which == 14) { return kana_operator_apply(st(7), op(4), st(5)); }
+    if (which == 15) { return kana_operator_rx(op(9), 0.5); }
+    if (which == 16) { return kana_operator_apply(st(7), op(5), st(0)); }
+    if (which == 17) { return kana_state_measure(&found, st(7), st(3), 0.5); }
+    if (which == 18) { return kana_state_measure_qubit(&found, st(7), st(4), 0, 0.5); }
+    if (which == 19) { return kana_state_sample(&buf, st(3), r, 100); }
+    if (which == 20) { return kana_state_bloch_vector(&v, st(3)) + load64(&v); }
+    if (which == 21) { return kana_state_sample(&buf, st(6), r, 1000); }
+    if (which == 22) { return kana_state_measure_qubit(&found, st(7), st(6), 3, 0.4); }
+    var a: KanaZyz;
+    return kana_operator_zyz_decomposition(&a, op(0)) + load64(&a);
+}
+
+# The benches of density matrices, channels, evolution and KAK, 24 to 42.
+fn large(which): i64 {
+    var x: f64 = 0.0;
+    var half: f64 = 0.5;
+    if (which == 24) { return kana_bell_phi_plus(&bell); }
+    if (which == 25) {
+        x = kana_concurrence_pure(&bell, 4);
+        return load64(&x);
+    }
+    if (which == 26) { return kana_density_from_pure_state(rho(9), &bell, 4); }
+    if (which == 27) { return kana_density_partial_trace_b(rho(9), rho(0), 2, 2); }
+    if (which == 28) {
+        x = kana_density_purity(rho(0));
+        return load64(&x);
+    }
+    if (which == 29) { return kana_density_von_neumann_entropy(&x, rho(1)) + load64(&x); }
+    if (which == 30) { return kana_density_von_neumann_entropy(&x, rho(0)) + load64(&x); }
+    if (which < 34) { return kana_channel_apply(rho(9), ch(which - 31), rho(2)); }
+    if (which == 34) { return kana_density_hermitian_eigenvalues(&buf, rho(3)); }
+    if (which == 35) { return kana_density_hermitian_eigenvalues(&buf, rho(4)); }
+    if (which == 36) { return kana_state_fidelity(&x, rho(5), rho(6)) + load64(&x); }
+    if (which == 37) { return kana_schmidt_decomposition(&buf, swapped, 1024, 32, 32); }
+    if (which == 38) { return kana_hamiltonian_evolution_operator(op(9), ham(0), 0.1); }
+    if (which == 39) { return kana_hamiltonian_evolve_density(rho(9), ham(1), rho(7), 1.0, 100); }
+    if (which == 40) { return kana_hamiltonian_evolve_density(rho(9), ham(2), rho(8), 0.5, 20); }
+    var k: KanaKak;
+    return kana_operator_kak_decomposition(&k, op(4)) + load64(&k);
+}
+
+# One call of a bench: 50 on are the circuits.
+fn call(which): i64 {
+    if (which < 24) { return small(which); }
+    if (which < 50) { return large(which); }
+    if (which != 59) { return kana_circuit_execute(st(8), ci(which - 50)); }
+    var r: f64[2];
+    r[0] = 0.5;
+    r[1] = 0.5;
+    return kana_circuit_execute_with_measurement(st(8), &buf, ci(9), &r, 2);
+}
+
+# Times WINDOWS windows of `calls` calls of bench `which`.
+fn measure(name, which, calls): i64 {
+    var b = bench_new(name);
+    var w = 0;
+    while (w < WINDOWS) {
+        var i = 0;
+        bench_batch_start(b);
+        while (i < calls) {
+            sink = sink + call(which);
+            i = i + 1;
+        }
+        bench_batch_stop(b, calls);
+        w = w + 1;
+    }
+    bench_report(b);
+    return 0;
+}
+
+# Runs the benches, in the order of 1.1.1's groups.
+fn main(): i64 {
+    alloc_init();
+    setup();
+    measure("floor", 0, 4096);
+    measure("state/zero_1q", 1, 4096);
+    measure("state/zero_4q", 2, 4096);
+    measure("state/zero_8q", 3, 4096);
+    measure("state/plus", 4, 4096);
+    measure("state/inner_product_1q", 5, 4096);
+    measure("state/probabilities_4q", 6, 4096);
+    measure("state/tensor_product_1q", 7, 4096);
+    measure("operator/hadamard_create", 8, 4096);
+    measure("operator/hadamard_apply_1q", 9, 4096);
+    measure("operator/multiply_2x2", 10, 4096);
+    measure("operator/dagger_2x2", 11, 4096);
+    measure("operator/tensor_product_2x2", 12, 4096);
+    measure("operator/cnot_create", 13, 4096);
+    measure("operator/cnot_apply_2q", 14, 4096);
+    measure("entanglement/bell_phi_plus", 24, 4096);
+    measure("entanglement/concurrence_pure", 25, 4096);
+    measure("entanglement/density_matrix_2q", 26, 4096);
+    measure("entanglement/partial_trace_2q", 27, 4096);
+    measure("entanglement/purity_2q", 28, 4096);
+    measure("entanglement/von_neumann_entropy_2x2", 29, 4096);
+    measure("entanglement/von_neumann_entropy_4x4", 30, 2048);
+    measure("circuit/execute_1q_1gate", 50, 4096);
+    measure("circuit/execute_2q_2gate", 51, 4096);
+    measure("circuit/execute_3q_3gate", 52, 4096);
+    measure("circuit/bell_circuit_2q", 53, 4096);
+    measure("circuit/cnot_non_adjacent_3q", 54, 4096);
+    measure("circuit/qft_3q", 55, 2048);
+    measure("circuit/toffoli_3q", 56, 4096);
+    measure("circuit/10_gates_1q_unfused", 57, 4096);
+    measure("circuit/10_gates_1q_fused", 58, 4096);
+    measure("circuit/grover_2q", 59, 2048);
+    measure("circuit/vqe_2q_1layer", 60, 4096);
+    measure("noise/depolarizing_apply", 31, 4096);
+    measure("noise/amplitude_damping_apply", 32, 4096);
+    measure("noise/phase_damping_apply", 33, 4096);
+    measure("measurement/measure_1q", 17, 4096);
+    measure("measurement/measure_qubit_2q", 18, 4096);
+    measure("measurement/sample_1q_100", 19, 1024);
+    measure("measurement/bloch_vector", 20, 4096);
+    measure("rotation/rx_create", 15, 4096);
+    measure("rotation/rx_apply_1q", 16, 4096);
+    measure("circuit_scale/h_layer_9q", 61, 32);
+    measure("circuit_scale/h_layer_16q", 62, 2);
+    measure("circuit_scale/h_cnot_chain_16q", 63, 2);
+    measure("circuit_scale/h_toffoli_chain_12q", 64, 4);
+    measure("circuit_scale/qft_10q", 65, 8);
+    measure("measurement_scale/sample_10q_1000", 21, 32);
+    measure("measurement_scale/measure_qubit_10q", 22, 256);
+    measure("entanglement_scale/eigenvalues_16x16", 34, 32);
+    measure("entanglement_scale/eigenvalues_64x64", 35, 2);
+    measure("entanglement_scale/state_fidelity_mixed_4x4", 36, 128);
+    measure("entanglement_scale/schmidt_10q_32x32", 37, 4);
+    measure("dynamics/evolution_operator_4x4", 38, 256);
+    measure("dynamics/lindblad_2q_100steps", 39, 4);
+    measure("dynamics/lindblad_3q_20steps", 40, 4);
+    measure("decomposition/zyz_hadamard", 23, 1024);
+    measure("decomposition/kak_cnot", 41, 128);
+    if (sink == 1) { println("sink"); }
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

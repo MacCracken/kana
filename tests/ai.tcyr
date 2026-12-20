@@ -1,0 +1,144 @@
+# ai.tcyr — 1.1.1's tests of ai.rs, and the registration against a daimon on the loopback.
+
+include "tests/library.cyr"
+include "src/ai.cyr"
+include "tests/daimon_stub.cyr"
+
+# The defaults, and a config's text, which never has the key.
+# rust src/ai.rs: test_default_config, test_hoosh_default, test_daimon_client_new, test_daimon_config_with_api_key
+# rust src/ai.rs: test_daimon_config_debug_redacts_api_key
+fn configs() {
+    test_group("configs");
+    var c: KanaDaimonConfig;
+    var h: KanaHooshConfig;
+    var b: KanaBuf;
+    kana_daimon_config_init(&c);
+    kana_hoosh_config_init(&h);
+    kana_buf_init(&b);
+    ok(kana_daimon_config_default(&c), "daimon's default");
+    assert_streq(c_string(_kana_daimon_endpoint(&c)), "http://localhost:8090", "its endpoint");
+    assert_eq(c.has_key, 0, "and no key");
+    ok(kana_daimon_config_display(&c, &b), "as text");
+    assert_streq(c_string(&b), "DaimonConfig { endpoint: \"http://localhost:8090\", api_key: None }", "says so");
+    ok(kana_hoosh_config_default(&h), "hoosh's default");
+    assert_streq(c_string(_kana_hoosh_endpoint(&h)), "http://localhost:8088", "its endpoint");
+    ok(kana_daimon_config_new(&c, "http://example.com", "super-secret-token"), "with a key");
+    assert_streq(c_string(_kana_daimon_key(&c)), "super-secret-token", "which it has");
+    b.len = 0;
+    ok(kana_daimon_config_display(&c, &b), "as text");
+    assert_eq(has(c_string(&b), "super-secret-token"), 0, "the key is not in it");
+    assert_eq(has(c_string(&b), "<redacted>"), 1, "... but that there is one");
+    var cl: KanaDaimonClient;
+    kana_daimon_client_init(&cl);
+    ok(kana_daimon_client_new(&cl, &c), "a client");
+    assert_eq(cl.timeout_ms, 30000, "of 30 s");
+    kana_daimon_client_drop(&cl);
+    kana_buf_drop(&b);
+    kana_daimon_config_drop(&c);
+    kana_hoosh_config_drop(&h);
+    return 0;
+}
+
+# Both configs as JSON.
+# rust src/ai.rs: test_daimon_config_serde_roundtrip, test_hoosh_config_serde_roundtrip
+fn json() {
+    test_group("configs as JSON");
+    var c: KanaDaimonConfig;
+    var h: KanaHooshConfig;
+    var b: KanaBuf;
+    kana_daimon_config_init(&c);
+    kana_hoosh_config_init(&h);
+    kana_buf_init(&b);
+    var text = "{\"endpoint\":\"http://example.com\",\"api_key\":\"key123\"}";
+    ok(kana_daimon_config_from_json(&c, text, strlen(text)), "read");
+    ok(kana_daimon_config_to_json(&c, &b), "... and written");
+    assert_streq(c_string(&b), text, "is the same");
+    text = "{\"endpoint\":\"x\"}";
+    ok(kana_daimon_config_from_json(&c, text, strlen(text)), "with no key");
+    b.len = 0;
+    ok(kana_daimon_config_to_json(&c, &b), "written");
+    assert_streq(c_string(&b), "{\"endpoint\":\"x\",\"api_key\":null}", "with null for it");
+    refused(kana_daimon_config_from_json(&c, "{\"endpoint\":5}", 14), KANA_ERR_DESERIALIZE, "5 is no endpoint");
+    assert_streq(c_string(_kana_daimon_endpoint(&c)), "x", "and the config is as it was");
+    ok(kana_hoosh_config_from_json(&h, text, strlen(text)), "hoosh's");
+    b.len = 0;
+    ok(kana_hoosh_config_to_json(&h, &b), "written");
+    assert_streq(c_string(&b), text, "is the same");
+    kana_buf_drop(&b);
+    kana_daimon_config_drop(&c);
+    kana_hoosh_config_drop(&h);
+    return 0;
+}
+
+# Registers with the stub, which answers `status` and `body`. Returns the code; the id is at `id`.
+fn register(id: *i64, key, status, body: cstring, tail: cstring, err: *KanaError): i64 {
+    var url: KanaBuf;
+    kana_buf_init(&url);
+    var e = _kana_buf_cstr(&url, "http://") | _kana_buf_cstr(&url, _ds_addr()) | _kana_buf_cstr(&url, tail);
+    ok(e, "the stub's URL");
+    var c: KanaDaimonConfig;
+    var cl: KanaDaimonClient;
+    kana_daimon_config_init(&c);
+    kana_daimon_client_init(&cl);
+    ok(kana_daimon_config_new(&c, c_string(&url), key), "a config");
+    ok(kana_daimon_client_new(&cl, &c), "a client");
+    if (status == 0) { cl.timeout_ms = 300; }
+    var th = _ds_serve(status, body, strlen(body), "/v1/agents", 10);
+    e = kana_daimon_client_register_agent(id, &cl, err);
+    _ds_finish(th);
+    kana_buf_drop(&url);
+    kana_daimon_config_drop(&c);
+    kana_daimon_client_drop(&cl);
+    return e;
+}
+
+# The request on the wire, and every answer that is none.
+fn registered() {
+    test_group("registration");
+    assert(_ds_addr() != 0, "the stub listens");
+    var id: i64[1];
+    var err: KanaError;
+    kana_error_init(&err);
+    id[0] = -1;
+    ok(register(&id, "secret-xyz", 201, "{\"id\":42,\"name\":\"kana\",\"type\":\"User\",\"status\":0}", "//", &err),
+      "201");
+    assert_eq(id[0], 42, "with the id 42");
+    store8(_ds_captured() + _ds_captured_len(), 0);
+    var sent = _ds_captured();
+    assert_eq(has(sent, "POST /v1/agents HTTP/1.1"), 1, "at the path that daimon serves, the slashes cut");
+    assert_eq(has(sent, "Authorization: Bearer secret-xyz"), 1, "the key as a bearer token");
+    assert_eq(has(sent,
+        "{\"capabilities\":[\"quantum_state\",\"operators\",\"entanglement\",\"circuits\"],\"name\":\"kana\"}"),
+      1, "and what kana can do");
+    refused(register(&id, 0, 401, "{\"error\":\"unauthorized\"}", "", &err), KANA_ERR_INVALID_PARAMETER, "401");
+    assert_streq(text_of(&err), "invalid parameter: registration failed with status 401", "... says so");
+    store8(_ds_captured() + _ds_captured_len(), 0);
+    assert_eq(has(_ds_captured(), "Authorization"), 0, "with no key there is no such header");
+    refused(register(&id, 0, 200, "{\"agent\":1}", "", &err), KANA_ERR_INVALID_PARAMETER, "an answer with no id");
+    assert_streq(text_of(&err), "invalid parameter: registration response missing 'id' field", "... says so");
+    refused(register(&id, 0, 200, "[", "", &err), KANA_ERR_INVALID_PARAMETER, "an answer that is no JSON");
+    assert_streq(text_of(&err), "invalid parameter: invalid registration response: not a JSON object", "... says so");
+    refused(register(&id, 0, 0, "", "", &err), KANA_ERR_INVALID_PARAMETER, "no answer within the time");
+    assert_eq(has(text_of(&err), "registration request failed"), 1, "... says so");
+    refused(register(&id, "bad\r\nX: 1", 201, "{\"id\":1}", "", &err), KANA_ERR_INVALID_PARAMETER,
+      "a key with a line break");
+    assert_streq(text_of(&err), "invalid parameter: the API key has a control character",
+      "... says so, and not the key");
+    assert_eq(_ds_captured_len(), 0, "and nothing is sent");
+    refused(register(&id, 0, 201, "{\"id\":1}", "/a\nb", &err), KANA_ERR_INVALID_PARAMETER, "a URL with one");
+    assert_eq(id[0], 42, "and the id is as it was");
+    kana_error_drop(&err);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    configs();
+    json();
+    registered();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

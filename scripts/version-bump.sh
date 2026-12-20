@@ -1,15 +1,8 @@
 #!/usr/bin/env bash
+# Writes the version. VERSION is its only place: cyrius.cyml reads it, and the bundles' heads are written again from it.
 set -euo pipefail
-
-# Bump version in VERSION file and Cargo.toml
-NEW_VERSION="${1:?Usage: $0 <new-version>}"
-
-echo "$NEW_VERSION" > VERSION
-
-# Update Cargo.toml version
-sed -i "s/^version = \".*\"/version = \"$NEW_VERSION\"/" Cargo.toml
-
-# Update Cargo.lock
-cargo check --quiet 2>/dev/null || true
-
-echo "Bumped to $NEW_VERSION"
+cd "$(dirname "$0")/.."
+echo "${1:?Usage: $0 <new-version>}" > VERSION
+cyrius distlib --all > /dev/null 2>&1 || true   # exits 1 for the bundles that stand on the core; --check is the verdict
+cyrius distlib --check
+echo "Bumped to $1"

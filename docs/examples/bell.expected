@@ -1,0 +1,15 @@
+q0: ─H──●──
+q1: ────X──
+P(00) = 0.5000
+P(01) = 0.0000
+P(10) = 0.0000
+P(11) = 0.5000
+concurrence: 1.0000
+Schmidt rank: 2
+measured 1, and P(11) is now 1.0000
+OPENQASM 2.0;
+include "qelib1.inc";
+qreg q[2];
+h q[0];
+cx q[0], q[1];
+

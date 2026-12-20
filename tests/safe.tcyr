@@ -1,0 +1,143 @@
+# safe.tcyr — 1.1.1's tests of safe.rs, and what its compiler refused: a qubit used twice.
+
+include "tests/library.cyr"
+
+# A KanaQuantumBuilder, three KanaQubits and the KanaCircuit that is built, which the tests share.
+var b: i64[9];
+var q: i64[9];
+var c: i64[5];
+
+# The address of handle k.
+fn at(k): *KanaQubit {
+    return &q + k * sizeof(KanaQubit);
+}
+
+# Starts again with n qubits.
+fn start(n): i64 {
+    return ok(kana_builder_new(&b, &q, n), "a builder");
+}
+
+# Builds, runs, and asserts the probability of the basis state i.
+fn gives(n, i, want: f64, name): i64 {
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(kana_builder_build(&c, &b, &q, n), "built");
+    ok(kana_circuit_execute(&s, &c), "run");
+    assert_chance(&s, i, want, 0.0000000000000005, name);
+    return kana_state_drop(&s);
+}
+
+# Circuits through handles.
+# rust src/safe.rs: test_bell_state, test_ghz_state, test_measurement, test_swap_returns_swapped, test_rotation_gates
+# rust src/safe.rs: test_toffoli, test_controlled_u, test_cswap_keeps_handles_on_their_wires
+fn built() {
+    test_group("circuits through handles");
+    start(2);
+    ok(kana_builder_h(&b, at(0)), "H");
+    ok(kana_builder_cx(&b, at(0), at(1)), "CNOT");
+    gives(2, 3, 0.5, "a Bell pair");
+    start(3);
+    ok(kana_builder_h(&b, at(0)), "H");
+    ok(kana_builder_cx(&b, at(0), at(1)), "CNOT");
+    ok(kana_builder_cx(&b, at(0), at(2)), "CNOT");
+    gives(3, 7, 0.5, "three qubits as one");
+    start(1);
+    var bit: KanaClassicalBit;
+    ok(kana_builder_h(&b, at(0)), "H");
+    ok(kana_builder_measure(&bit, &b, at(0)), "measured");
+    assert_eq(bit.qubit, 0, "qubit 0");
+    ok(kana_builder_build(&c, &b, &q, 1), "built");
+    assert_eq(kana_circuit_num_gates(&c), 2, "H and M");
+    start(2);
+    ok(kana_builder_x(&b, at(0)), "X");
+    ok(kana_builder_swap(&b, at(0), at(1)), "SWAP");
+    assert(at(0).wire == 1 && at(1).wire == 0, "the handles follow the states");
+    ok(kana_builder_x(&b, at(0)), "so X on the first");
+    gives(2, 0, 1.0, "undoes the X on it");
+    start(1);
+    ok(kana_builder_rx(&b, at(0), 3.141592653589793), "Rx(π)");
+    ok(kana_builder_ry(&b, at(0), 3.141592653589793), "Ry(π)");
+    ok(kana_builder_rz(&b, at(0), 1.0), "Rz(1)");
+    ok(kana_builder_y(&b, at(0)), "Y");
+    ok(kana_builder_z(&b, at(0)), "Z");
+    ok(kana_builder_s(&b, at(0)), "S");
+    ok(kana_builder_t(&b, at(0)), "T");
+    gives(1, 1, 1.0, "flipped three times");
+    start(3);
+    ok(kana_builder_x(&b, at(0)), "X");
+    ok(kana_builder_x(&b, at(1)), "X");
+    ok(kana_builder_ccx(&b, at(0), at(1), at(2)), "Toffoli");
+    ok(kana_builder_cz(&b, at(0), at(2)), "CZ");
+    gives(3, 7, 1.0, "|111⟩");
+    start(2);
+    var h: KanaOperator;
+    kana_operator_init(&h);
+    kana_operator_hadamard(&h);
+    ok(kana_builder_x(&b, at(0)), "X");
+    ok(kana_builder_cu(&b, at(0), at(1), &h), "a controlled H");
+    gives(2, 2, 0.5, "|1⟩|+⟩");
+    kana_operator_drop(&h);
+    start(3);
+    ok(kana_builder_x(&b, at(1)), "X on the second");
+    ok(kana_builder_cswap(&b, at(0), at(1), at(2)), "Fredkin, whose control is |0⟩");
+    ok(kana_builder_x(&b, at(1)), "X on the second again");
+    gives(3, 0, 1.0, "is on the same wire");
+    return 0;
+}
+
+# A copy of a handle is no use once the qubit has been through a gate, and a handle only where it came from.
+fn no_cloning() {
+    test_group("no cloning");
+    var err: KanaError;
+    var old: KanaQubit;
+    kana_error_init(&err);
+    start(2);
+    memcpy(&old, at(0), sizeof(KanaQubit));
+    ok(kana_builder_h(&b, at(0)), "H through the handle");
+    refused(kana_builder_x(&b, &old, &err), KANA_ERR_INVALID_PARAMETER, "X through a copy of it from before");
+    assert_streq(text_of(&err), "invalid parameter: qubit 0 was already consumed by another gate", "... says so");
+    refused(kana_builder_cx(&b, &old, at(1)), KANA_ERR_INVALID_PARAMETER, "as a control");
+    refused(kana_builder_cx(&b, at(1), &old), KANA_ERR_INVALID_PARAMETER, "as a target");
+    refused(kana_builder_rx(&b, &old, 0.1), KANA_ERR_INVALID_PARAMETER, "in a rotation");
+    var bit: KanaClassicalBit;
+    refused(kana_builder_measure(&bit, &b, &old), KANA_ERR_INVALID_PARAMETER, "in a measurement");
+    refused(kana_builder_cx(&b, at(1), at(1)), KANA_ERR_INVALID_PARAMETER, "one qubit as both");
+    ok(kana_builder_x(&b, at(1)), "a gate that was refused used up nothing");
+    var pair: i64[6];
+    memcpy(&pair, at(0), 24);
+    memcpy(&pair + 24, at(0), 24);
+    refused(kana_builder_build(&c, &b, &pair, 2), KANA_ERR_INVALID_PARAMETER, "one handle given back twice");
+    memcpy(&pair + 24, &old, 24);
+    refused(kana_builder_build(&c, &b, &pair, 2), KANA_ERR_INVALID_PARAMETER, "an old one given back");
+    refused(kana_builder_build(&c, &b, &q, 1, &err), KANA_ERR_INVALID_PARAMETER, "one of two given back");
+    assert_streq(text_of(&err), "invalid parameter: must return all 2 qubits, got 1", "... says so");
+    ok(kana_builder_build(&c, &b, &q, 2), "both: and nothing was lost on the way");
+    assert_eq(kana_circuit_num_gates(&c), 2, "H and X");
+    refused(kana_builder_h(&b, at(0)), KANA_ERR_INVALID_PARAMETER, "what is built takes no more gates");
+    var other: KanaQuantumBuilder;
+    var mine: i64[3];
+    kana_builder_init(&other);
+    start(1);
+    ok(kana_builder_new(&other, &mine, 1), "another builder");
+    refused(kana_builder_h(&b, &mine, &err), KANA_ERR_INVALID_PARAMETER, "has handles of its own");
+    assert_streq(text_of(&err), "invalid parameter: qubit 0 is not a handle of this builder", "... says so");
+    kana_builder_drop(&other);
+    refused(kana_builder_new(&b, &q, -1), KANA_ERR_INVALID_PARAMETER, "fewer qubits than none");
+    kana_error_drop(&err);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    kana_builder_init(&b);
+    kana_circuit_init(&c);
+    built();
+    no_cloning();
+    kana_builder_drop(&b);
+    kana_circuit_drop(&c);
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

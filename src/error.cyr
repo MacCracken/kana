@@ -1,0 +1,321 @@
+# error.cyr — kana's errors: a code for the program, and the text Rust 1.1.1's `KanaError` carries.
+# spec: error.rs
+#
+# A fallible function returns a code, KANA_ERR_NONE when it succeeded, and takes an `err: *KanaError` as its last
+# argument, which may be 0 or left out, for the values and the text. It writes to `err` only when it fails. Codes 1 to 7
+# are 1.1.1's variants in order; the rest are the port's own. They are append-only and never renumbered.
+#
+# Every error is built here, so with KANA_LOGGING defined each one is also an event, as 1.1.1's constructors make it:
+# `warn` for rejected input.
+
+enum KanaErrorCode {
+    KANA_ERR_NONE = 0;
+    # Two dimensions that must agree do not: `expected` and `got`.
+    KANA_ERR_DIMENSION_MISMATCH = 1;
+    # A state's norm, `value`, is not 1.
+    KANA_ERR_NOT_NORMALIZED = 2;
+    # An operator is not unitary: `value` is how far an entry of U†U is from the identity's.
+    KANA_ERR_NOT_UNITARY = 3;
+    # A qubit's index, `index`, is not one of a system of `num_qubits`.
+    KANA_ERR_INVALID_QUBIT_INDEX = 4;
+    # The subsystems' dimensions do not multiply to the system's.
+    KANA_ERR_INCOMPATIBLE_SUBSYSTEMS = 5;
+    # A division by zero: the message says where.
+    KANA_ERR_DIVISION_BY_ZERO = 6;
+    # An input is invalid or out of range: the message says why.
+    KANA_ERR_INVALID_PARAMETER = 7;
+    # An allocation was refused, where Rust aborts the process or says InvalidParameter.
+    KANA_ERR_OUT_OF_MEMORY = 8;
+    # A JSON document was malformed or did not fit the type.
+    KANA_ERR_DESERIALIZE = 9;
+}
+
+# An error: its code, the values its variant carries, each 0 in the others, and its message's bytes. Call
+# kana_error_init on a new record before anything else (a struct local starts with whatever the stack held), and
+# kana_error_drop when done with it.
+struct KanaError { code; expected; got; index; num_qubits; value: f64; msg: KanaBuf; }
+
+# Makes `err` no error, its text to come from the Allocator `owner` (0: the freelist). It frees nothing.
+fn kana_error_init(err: *KanaError, owner = 0): i64 {
+    _kana_error_mark(err, KANA_ERR_NONE);
+    return kana_buf_init(_kana_error_msg(err), owner);
+}
+
+# Frees the message and makes `err` no error.
+fn kana_error_drop(err: *KanaError): i64 {
+    _kana_error_mark(err, KANA_ERR_NONE);
+    return kana_buf_drop(_kana_error_msg(err));
+}
+
+# The message's buffer inside `err`.
+#must_use
+fn _kana_error_msg(err: *KanaError): *KanaBuf {
+    var p = err;
+    return p + offsetof(KanaError, msg);
+}
+
+# Gives `err` the code, and none of the rest of what it held but its message.
+fn _kana_error_mark(err: *KanaError, code): i64 {
+    err.code = code;
+    err.expected = 0;
+    err.got = 0;
+    err.index = 0;
+    err.num_qubits = 0;
+    err.value = 0.0;
+    return code;
+}
+
+# Makes `err` the error `code` with the `n` bytes at `p` as its message. Returns `code`. `err` may be 0. A message that
+# cannot be allocated is left empty: the code, which is what a program acts on, stands.
+fn kana_error_set(err: *KanaError, code, p, n): i64 {
+    if (err == 0) { return code; }
+    var m: *KanaBuf = _kana_error_msg(err);
+    _kana_error_mark(err, code);
+    m.len = 0;
+    var refused = _kana_buf_append(m, p, n, 1);          # and then the message is still empty
+    return code;
+}
+
+# The name of a code: Rust's variant name for 1 to 7, then the port's own.
+#must_use
+#pure
+fn kana_error_name(code): cstring {
+    match code {
+        KANA_ERR_NONE => { return "None"; }
+        KANA_ERR_DIMENSION_MISMATCH => { return "DimensionMismatch"; }
+        KANA_ERR_NOT_NORMALIZED => { return "NotNormalized"; }
+        KANA_ERR_NOT_UNITARY => { return "NotUnitary"; }
+        KANA_ERR_INVALID_QUBIT_INDEX => { return "InvalidQubitIndex"; }
+        KANA_ERR_INCOMPATIBLE_SUBSYSTEMS => { return "IncompatibleSubsystems"; }
+        KANA_ERR_DIVISION_BY_ZERO => { return "DivisionByZero"; }
+        KANA_ERR_INVALID_PARAMETER => { return "InvalidParameter"; }
+        KANA_ERR_OUT_OF_MEMORY => { return "OutOfMemory"; }
+        KANA_ERR_DESERIALIZE => { return "Deserialize"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# Appends the error's text to `out`, as Rust's `{}` writes it. Returns KANA_ERR_OUT_OF_MEMORY, with `out` as it was, if
+# there is no memory for it.
+#must_use
+fn kana_error_display(err: *KanaError, out: *KanaBuf): i64 {
+    var m: *KanaBuf = _kana_error_msg(err);
+    var before = out.len;
+    var w: i64[2];
+    w[0] = err.expected;
+    w[1] = err.got;
+    var text = "unknown error";
+    var says = 1;                                        # whether the message follows
+    match err.code {
+        KANA_ERR_NONE => { text = "no error"; says = 0; }
+        KANA_ERR_DIMENSION_MISMATCH => { text = "invalid state dimension: expected {i}, got {i}"; says = 0; }
+        KANA_ERR_NOT_NORMALIZED => {
+            text = "state vector not normalized: norm = {} (expected 1.0)";
+            says = 0;
+            w[0] = _kana_error_value(err);
+        }
+        KANA_ERR_NOT_UNITARY => {
+            text = "operator not unitary: U†U deviation = {}";
+            says = 0;
+            w[0] = _kana_error_value(err);
+        }
+        KANA_ERR_INVALID_QUBIT_INDEX => {
+            text = "invalid qubit index: {i} (system has {i} qubits)";
+            says = 0;
+            w[0] = err.index;
+            w[1] = err.num_qubits;
+        }
+        KANA_ERR_INCOMPATIBLE_SUBSYSTEMS => {
+            text = "incompatible subsystem dimensions for partial trace";
+            says = 0;
+        }
+        KANA_ERR_DIVISION_BY_ZERO => { text = "division by zero in quantum calculation"; }
+        KANA_ERR_INVALID_PARAMETER => { text = "invalid parameter"; }
+        KANA_ERR_OUT_OF_MEMORY => { text = "out of memory"; }
+        KANA_ERR_DESERIALIZE => { text = "deserialize error"; }
+        _ => { text = "unknown error"; }
+    }
+    var e = _kana_buf_format(out, text, &w, 2);
+    if (says == 1 && (m.len > 0 || err.code <= KANA_ERR_INVALID_PARAMETER)) {
+        e = e | _kana_buf_cstr(out, ": ") | _kana_buf_append(out, m.ptr, m.len, 1);
+    }
+    if (e != KANA_ERR_NONE) {
+        out.len = before;
+        return KANA_ERR_OUT_OF_MEMORY;
+    }
+    return KANA_ERR_NONE;
+}
+
+# The bits of the f64 an error carries.
+#must_use
+fn _kana_error_value(err: *KanaError): i64 {
+    var p = err;
+    return load64(p + offsetof(KanaError, value));
+}
+
+# ── building a message ──────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends `text` with each placeholder replaced by the next of the `n` words at `words`. The placeholders are Rust's,
+# but for the two that name a type, which a word does not say: `{}`, `{:?}` and `{:.6}` are an f64 as Rust writes it,
+# `{i}` an integer and `{s}` a C string. Any other brace is itself.
+#must_use
+fn _kana_buf_format(out: *KanaBuf, text: cstring, words, n): i64 {
+    var k = 0;
+    var e = KANA_ERR_NONE;
+    var p = text;
+    while (load8(p) != 0) {
+        var run = 0;
+        while (load8(p + run) != 0 && load8(p + run) != 123) { run = run + 1; }
+        e = e | _kana_buf_append(out, p, run, 1);
+        p = p + run;
+        if (load8(p) != 0) {
+            var used = 0;
+            if (k < n) { used = _kana_buf_placeholder(out, p + 1, load64(words + 8 * k)); }
+            if (used < 0) { return KANA_ERR_OUT_OF_MEMORY; }
+            if (used == 0) {
+                e = e | _kana_buf_append(out, p, 1, 1);
+            } else {
+                k = k + 1;
+            }
+            p = p + 1 + used;
+        }
+    }
+    return e;
+}
+
+# 1 when the C string at `p` starts with `word`.
+#must_use
+fn _kana_text_starts(p, word: cstring): i64 {
+    var k = 0;
+    while (load8(word + k) != 0) {
+        if (load8(p + k) != load8(word + k)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# Appends `word` as the placeholder at `p`, just past its opening brace, says. Returns how many bytes the rest of the
+# placeholder has, 0 when it is none, or -1 when memory is refused.
+#must_use
+fn _kana_buf_placeholder(out: *KanaBuf, p, word): i64 {
+    var x: f64 = word;
+    var e = KANA_ERR_NONE;
+    var used = 0;
+    if (_kana_text_starts(p, "}") == 1) {
+        used = 1;
+        e = _kana_buf_display(out, x);
+    } elif (_kana_text_starts(p, "i}") == 1) {
+        used = 2;
+        e = _kana_buf_int(out, word);
+    } elif (_kana_text_starts(p, "s}") == 1) {
+        used = 2;
+        e = _kana_buf_cstr(out, word);
+    } elif (_kana_text_starts(p, ":?}") == 1) {
+        used = 3;
+        e = _kana_buf_debug(out, x);
+    } elif (_kana_text_starts(p, ":.6}") == 1) {
+        used = 4;
+        e = _kana_buf_fixed(out, x, 6);
+    }
+    if (e != KANA_ERR_NONE) { return -1; }
+    return used;
+}
+
+# ── the constructors of error.rs ────────────────────────────────────────────────────────────────────────────────────
+# Each makes `err`, which may be 0, its error and returns the code, so a function can end `return _kana_…(err, …);`.
+
+# KANA_ERR_DIMENSION_MISMATCH.
+fn _kana_dimension_mismatch(err: *KanaError, expected, got): i64 {
+    #ifdef KANA_LOGGING
+    _kana_event(SK_WARN, "dimension mismatch expected={i} got={i}", expected, got);
+    #endif
+    if (err != 0) {
+        kana_error_set(err, KANA_ERR_DIMENSION_MISMATCH, 0, 0);
+        err.expected = expected;
+        err.got = got;
+    }
+    return KANA_ERR_DIMENSION_MISMATCH;
+}
+
+# KANA_ERR_NOT_NORMALIZED.
+fn _kana_not_normalized(err: *KanaError, norm: f64): i64 {
+    #ifdef KANA_LOGGING
+    _kana_event(SK_WARN, "state vector not normalized norm={}", norm, 0);
+    #endif
+    if (err != 0) {
+        kana_error_set(err, KANA_ERR_NOT_NORMALIZED, 0, 0);
+        err.value = norm;
+    }
+    return KANA_ERR_NOT_NORMALIZED;
+}
+
+# KANA_ERR_NOT_UNITARY.
+fn _kana_not_unitary(err: *KanaError, deviation: f64): i64 {
+    #ifdef KANA_LOGGING
+    _kana_event(SK_WARN, "operator not unitary deviation={}", deviation, 0);
+    #endif
+    if (err != 0) {
+        kana_error_set(err, KANA_ERR_NOT_UNITARY, 0, 0);
+        err.value = deviation;
+    }
+    return KANA_ERR_NOT_UNITARY;
+}
+
+# KANA_ERR_INVALID_QUBIT_INDEX.
+fn _kana_invalid_qubit(err: *KanaError, index, num_qubits): i64 {
+    #ifdef KANA_LOGGING
+    _kana_event(SK_WARN, "invalid qubit index index={i} num_qubits={i}", index, num_qubits);
+    #endif
+    if (err != 0) {
+        kana_error_set(err, KANA_ERR_INVALID_QUBIT_INDEX, 0, 0);
+        err.index = index;
+        err.num_qubits = num_qubits;
+    }
+    return KANA_ERR_INVALID_QUBIT_INDEX;
+}
+
+# KANA_ERR_INCOMPATIBLE_SUBSYSTEMS.
+fn _kana_incompatible_subsystems(err: *KanaError): i64 {
+    #ifdef KANA_LOGGING
+    _kana_event(SK_WARN, "incompatible subsystem dimensions", 0, 0);
+    #endif
+    return kana_error_set(err, KANA_ERR_INCOMPATIBLE_SUBSYSTEMS, 0, 0);
+}
+
+# KANA_ERR_OUT_OF_MEMORY. No event: there may be no memory for one.
+fn _kana_no_memory(err: *KanaError): i64 {
+    return kana_error_set(err, KANA_ERR_OUT_OF_MEMORY, 0, 0);
+}
+
+# KANA_ERR_DIVISION_BY_ZERO, its message `text` with its placeholders replaced by a and b.
+fn _kana_division_by_zero(err: *KanaError, text: cstring, a, b): i64 {
+    var words: i64[2];
+    words[0] = a;
+    words[1] = b;
+    return _kana_fail(err, KANA_ERR_DIVISION_BY_ZERO, text, &words, 2);
+}
+
+# KANA_ERR_INVALID_PARAMETER, its message `text` with its placeholders replaced by a, b, c and d.
+fn _kana_invalid(err: *KanaError, text: cstring, a = 0, b = 0, c = 0, d = 0): i64 {
+    var words: i64[4];
+    words[0] = a;
+    words[1] = b;
+    words[2] = c;
+    words[3] = d;
+    return _kana_fail(err, KANA_ERR_INVALID_PARAMETER, text, &words, 4);
+}
+
+# Makes `err` the error `code` with the message that `text` gives, its placeholders replaced by the `n` words at
+# `words`. `err` may be 0. Returns `code`.
+fn _kana_fail(err: *KanaError, code, text: cstring, words, n): i64 {
+    #ifdef KANA_LOGGING
+    _kana_event_of(code, text, words, n);
+    #endif
+    if (err != 0) {
+        kana_error_set(err, code, 0, 0);
+        var m: *KanaBuf = _kana_error_msg(err);
+        if (_kana_buf_format(m, text, words, n) != KANA_ERR_NONE) { m.len = 0; }
+    }
+    return code;
+}

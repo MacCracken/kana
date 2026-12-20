@@ -1,0 +1,1029 @@
+# operator.cyr — operators as dense matrices: the standard gates, their algebra, the ZYZ and KAK decompositions, and a
+# sparse form.
+# spec: operator.rs, state.rs (measure_in_basis)
+#
+# A matrix is its rows one after another. The `out` records are state.cyr's: initialised before, freed and replaced on
+# success, as they were on failure, and allowed to be an operand.
+
+# An operator: a `dim` × `dim` matrix. It owns its elements: call kana_operator_init on a new one before anything else,
+# and kana_operator_drop when done with it.
+struct KanaOperator {
+    elements: KanaBuf;         # KanaComplexes, row by row
+    dim;
+}
+
+# The angles of a one-qubit unitary, e^(iα) Rz(β) Ry(γ) Rz(δ), α being `global_phase`.
+struct KanaZyz { global_phase: f64; beta: f64; gamma: f64; delta: f64; }
+
+# What the KAK decomposition says of a two-qubit unitary: it is e^(iφ) (A₁⊗A₂) exp(i(x XX + y YY + z ZZ)) (B₁⊗B₂), and
+# the interaction x, y, z is given in the canonical Weyl chamber, π/4 ≥ x ≥ y ≥ |z| with z ≥ 0 when x is π/4, so that
+# two gates are the same up to gates on one qubit exactly when theirs are equal. `cnot_count` is how many CNOTs the
+# gate needs, 0 to 3.
+struct KanaKak { x: f64; y: f64; z: f64; cnot_count; }
+
+# The largest dimension whose square an i64 holds.
+const _KANA_DIM_MAX = 3037000499;
+
+# Makes `op` a new operator with no element, its memory to come from the Allocator `owner` (0: the freelist).
+fn kana_operator_init(op: *KanaOperator, owner = 0): i64 {
+    op.dim = 0;
+    return kana_buf_init(_kana_operator_buf(op), owner);
+}
+
+# Frees what `op` holds and leaves it with no element, with the same owner.
+fn kana_operator_drop(op: *KanaOperator): i64 {
+    op.dim = 0;
+    return kana_buf_drop(_kana_operator_buf(op));
+}
+
+# The elements' buffer inside `op`.
+#must_use
+fn _kana_operator_buf(op: *KanaOperator): *KanaBuf {
+    return op;
+}
+
+# Gives `out` the dim² elements in `next` in place of its own.
+fn _kana_operator_take(out: *KanaOperator, next: *KanaBuf, dim): i64 {
+    out.dim = dim;
+    return _kana_buf_move(_kana_operator_buf(out), next);
+}
+
+# Makes `out` a copy of `op`.
+fn kana_operator_clone(out: *KanaOperator, op: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_copy(out, op.dim, op.elements.ptr, err);
+}
+
+# Makes `out` the operator with the dim² elements at `elements`, unchecked.
+fn _kana_operator_copy(out: *KanaOperator, dim, elements, err: *KanaError): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_append(&next, elements, dim * dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return _kana_operator_take(out, &next, dim);
+}
+
+# The `dim` × `dim` elements at `elements`, `count` of them, must be as many as they should and finite. `what` names
+# them in the message.
+fn _kana_check_matrix(what: cstring, dim, elements: *f64, count, err: *KanaError): i64 {
+    if (dim > _KANA_DIM_MAX) { return _kana_invalid(err, "{s} dimension {i} overflows", what, dim); }
+    if (count != dim * dim) { return _kana_dimension_mismatch(err, dim * dim, count); }
+    var k = 0;
+    while (k < count) {
+        if (_kana_finite2(elements[2 * k], elements[2 * k + 1]) == 0) {
+            return _kana_invalid(err, "{s} element ({i}, {i}) is not finite", what, k / dim, k % dim);
+        }
+        k = k + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` the operator of dimension `dim`, at least 1, with the `count` KanaComplexes at `elements`, dim² of them,
+# row by row and all finite.
+fn kana_operator_new(out: *KanaOperator, dim, elements, count, err: *KanaError = 0): i64 {
+    if (dim <= 0) { return _kana_invalid(err, "operator dimension must be > 0"); }
+    var e = _kana_check_matrix("operator", dim, elements, count, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    return _kana_operator_copy(out, dim, elements, err);
+}
+
+# Makes `out` the identity of dimension `dim`.
+fn kana_operator_identity(out: *KanaOperator, dim, err: *KanaError = 0): i64 {
+    if (dim < 0) { return _kana_invalid(err, "operator dimension must be > 0"); }
+    if (dim > _KANA_DIM_MAX) { return _kana_invalid(err, "operator dimension {i} overflows", dim); }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, dim * dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var i = 0;
+    while (i < dim) {
+        store64(next.ptr + _KANA_C * (i * dim + i), 1.0);
+        i = i + 1;
+    }
+    return _kana_operator_take(out, &next, dim);
+}
+
+# ── the gates ───────────────────────────────────────────────────────────────────────────────────────────────────────
+# Each makes `out` its gate. A two-qubit gate is indexed |q0 q1⟩, and a three-qubit one |q0 q1 q2⟩.
+
+# The 2 × 2 operator with the rows (a, b) and (c, d), each a real and an imaginary part.
+fn _kana_operator_2x2(out: *KanaOperator, ar: f64, ai: f64, br: f64, bi: f64, cr: f64, ci: f64, dr: f64, di: f64,
+  err: *KanaError): i64 {
+    var m: f64[8];
+    m[0] = ar;
+    m[1] = ai;
+    m[2] = br;
+    m[3] = bi;
+    m[4] = cr;
+    m[5] = ci;
+    m[6] = dr;
+    m[7] = di;
+    return _kana_operator_copy(out, 2, &m, err);
+}
+
+# Pauli's X, the NOT gate: |0⟩ ↔ |1⟩.
+fn kana_operator_pauli_x(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_2x2(out, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, err);
+}
+
+# Pauli's Y: |0⟩ → i|1⟩, |1⟩ → −i|0⟩.
+fn kana_operator_pauli_y(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_2x2(out, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, err);
+}
+
+# Pauli's Z: |1⟩ → −|1⟩.
+fn kana_operator_pauli_z(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_2x2(out, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, err);
+}
+
+# Hadamard's gate: |0⟩ → |+⟩, |1⟩ → |−⟩.
+fn kana_operator_hadamard(out: *KanaOperator, err: *KanaError = 0): i64 {
+    var s: f64 = _KANA_FRAC_1_SQRT_2;
+    return _kana_operator_2x2(out, s, 0.0, s, 0.0, s, 0.0, -s, 0.0, err);
+}
+
+# The gate S: |1⟩ → i|1⟩.
+fn kana_operator_phase_s(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_2x2(out, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, err);
+}
+
+# The gate T: |1⟩ → e^(iπ/4)|1⟩.
+fn kana_operator_phase_t(out: *KanaOperator, err: *KanaError = 0): i64 {
+    var s: f64 = _KANA_FRAC_1_SQRT_2;
+    return _kana_operator_2x2(out, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, s, s, err);
+}
+
+# The rotation around X by theta, e^(−iθX/2).
+fn kana_operator_rx(out: *KanaOperator, theta: f64, err: *KanaError = 0): i64 {
+    var s, c = _kana_sin_cos(theta / 2.0);
+    return _kana_operator_2x2(out, c, 0.0, 0.0, -s, 0.0, -s, c, 0.0, err);
+}
+
+# The rotation around Y by theta, e^(−iθY/2).
+fn kana_operator_ry(out: *KanaOperator, theta: f64, err: *KanaError = 0): i64 {
+    var s, c = _kana_sin_cos(theta / 2.0);
+    return _kana_operator_2x2(out, c, 0.0, -s, 0.0, s, 0.0, c, 0.0, err);
+}
+
+# The rotation around Z by theta, e^(−iθZ/2).
+fn kana_operator_rz(out: *KanaOperator, theta: f64, err: *KanaError = 0): i64 {
+    var s, c = _kana_sin_cos(theta / 2.0);
+    return _kana_operator_2x2(out, c, -s, 0.0, 0.0, 0.0, 0.0, c, s, err);
+}
+
+# The phase gate by phi: |1⟩ → e^(iφ)|1⟩.
+fn kana_operator_phase(out: *KanaOperator, phi: f64, err: *KanaError = 0): i64 {
+    var s, c = _kana_sin_cos(phi);
+    return _kana_operator_2x2(out, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, c, s, err);
+}
+
+# The gate that takes each basis state to itself but for `a` and `b`, which it exchanges.
+fn _kana_operator_exchange(out: *KanaOperator, dim, a, b, err: *KanaError): i64 {
+    var e = kana_operator_identity(out, dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var p = out.elements.ptr;
+    store64(p + _KANA_C * (a * dim + a), 0.0);
+    store64(p + _KANA_C * (b * dim + b), 0.0);
+    store64(p + _KANA_C * (a * dim + b), 1.0);
+    store64(p + _KANA_C * (b * dim + a), 1.0);
+    return KANA_ERR_NONE;
+}
+
+# The controlled NOT: q1 flips when q0 is |1⟩.
+fn kana_operator_cnot(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_exchange(out, 4, 2, 3, err);
+}
+
+# The controlled Z: |11⟩ → −|11⟩.
+fn kana_operator_cz(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_last(out, -1.0, 0.0, err);
+}
+
+# The gate diag(1, 1, 1, re + i im).
+fn _kana_operator_last(out: *KanaOperator, re: f64, im: f64, err: *KanaError): i64 {
+    var e = kana_operator_identity(out, 4, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var m: *f64 = _kana_f64s(out.elements.ptr);
+    m[30] = re;
+    m[31] = im;
+    return KANA_ERR_NONE;
+}
+
+# The controlled phase: |11⟩ → e^(iφ)|11⟩.
+fn _kana_operator_controlled_phase(out: *KanaOperator, phi: f64, err: *KanaError): i64 {
+    var s, c = _kana_sin_cos(phi);
+    return _kana_operator_last(out, c, s, err);
+}
+
+# The SWAP: |01⟩ ↔ |10⟩.
+fn kana_operator_swap(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_exchange(out, 4, 1, 2, err);
+}
+
+# Toffoli's gate, CCX: q2 flips when q0 and q1 are both |1⟩.
+fn kana_operator_toffoli(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_exchange(out, 8, 6, 7, err);
+}
+
+# Fredkin's gate, CSWAP: q1 and q2 change places when q0 is |1⟩.
+fn kana_operator_fredkin(out: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_operator_exchange(out, 8, 5, 6, err);
+}
+
+# The controlled `u`, a one-qubit operator: it is applied to q1 when q0 is |1⟩.
+fn kana_operator_controlled(out: *KanaOperator, u: *KanaOperator, err: *KanaError = 0): i64 {
+    if (u.dim != 2) { return _kana_dimension_mismatch(err, 2, u.dim); }
+    var m: f64[8];
+    memcpy(&m, u.elements.ptr, 64);
+    var e = kana_operator_identity(out, 4, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    memcpy(out.elements.ptr + _KANA_C * 10, &m, 32);
+    memcpy(out.elements.ptr + _KANA_C * 14, &m + 32, 32);
+    return KANA_ERR_NONE;
+}
+
+# ── reading ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The operator's dimension.
+#must_use
+fn kana_operator_dim(op: *KanaOperator): i64 {
+    return op.dim;
+}
+
+# The operator's elements, dim² KanaComplexes row by row, until it is next written to or dropped.
+#must_use
+fn kana_operator_elements(op: *KanaOperator): *f64 {
+    return op.elements.ptr;
+}
+
+# Puts the element at (row, col) at `out` and returns 1, or returns 0 when there is none.
+fn kana_operator_element(out: *KanaComplex, op: *KanaOperator, row, col): i64 {
+    if (row < 0 || row >= op.dim || col < 0 || col >= op.dim) { return 0; }
+    return _kana_entry(out, op.elements.ptr, op.elements.len, row * op.dim + col);
+}
+
+# The part of the operator's elements that are exactly 0.
+#must_use
+fn kana_operator_sparsity(op: *KanaOperator): f64 {
+    var total = op.elements.len;
+    if (total == 0) { return 0.0; }
+    var m: *f64 = _kana_f64s(op.elements.ptr);
+    var zeros = 0;
+    var k = 0;
+    while (k < 2 * total) {
+        if (m[k] == 0.0 && m[k + 1] == 0.0) { zeros = zeros + 1; }
+        k = k + 2;
+    }
+    return f64_from(zeros) / f64_from(total);
+}
+
+# KANA_ERR_NONE when the operator is a unitary of dimension `dim`.
+fn _kana_check_unitary(op: *KanaOperator, dim, err: *KanaError): i64 {
+    if (op.dim != dim) { return _kana_dimension_mismatch(err, dim, op.dim); }
+    var deviation: f64 = _kana_unitarity_deviation(op.elements.ptr, dim);
+    if (deviation > _KANA_UNITARY_TOLERANCE) { return _kana_not_unitary(err, deviation); }
+    return KANA_ERR_NONE;
+}
+
+# ── algebra ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` the state op|s⟩. KANA_ERR_NOT_UNITARY when that is not normalized.
+fn kana_operator_apply(out: *KanaStateVector, op: *KanaOperator, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    if (op.dim != s.amps.len) { return _kana_dimension_mismatch(err, op.dim, s.amps.len); }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.amps.owner);
+    if (_kana_buf_zeroed(&next, op.dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var x: *f64 = _kana_f64s(s.amps.ptr);
+    var to: *f64 = _kana_f64s(next.ptr);
+    var width = 2 * op.dim;
+    var row: *f64 = _kana_f64s(op.elements.ptr);
+    var i = 0;
+    while (i < width) {
+        var re: f64 = 0.0;
+        var im: f64 = 0.0;
+        var k = 0;
+        while (k < width) {
+            var mr: f64 = row[k];
+            var mi: f64 = row[k + 1];
+            var xr: f64 = x[k];
+            var xi: f64 = x[k + 1];
+            re = re + (mr * xr - mi * xi);
+            im = im + (mr * xi + mi * xr);
+            k = k + 2;
+        }
+        to[i] = re;
+        to[i + 1] = im;
+        row = row + width;
+        i = i + 2;
+    }
+    return _kana_state_applied(out, &next, s.num_qubits, err);
+}
+
+# Gives `out` the amplitudes in `next`, what an operator made of a state of n qubits, when they are a state, and frees
+# them when they are not.
+fn _kana_state_applied(out: *KanaStateVector, next: *KanaBuf, n, err: *KanaError): i64 {
+    var norm: f64 = _kana_norm(next.ptr, next.len);
+    var e = KANA_ERR_NONE;
+    if (f64_is_finite(norm) == 0) {
+        e = _kana_not_finite(err, next.ptr, next.len);
+    } elif (f64_abs(norm - 1.0) > KANA_NORM_TOLERANCE) {
+        e = _kana_not_unitary(err, f64_abs(norm - 1.0));
+    }
+    if (e == KANA_ERR_NONE) { return _kana_state_take(out, next, n); }
+    kana_buf_drop(next);
+    return e;
+}
+
+# Makes `out` the adjoint op†.
+fn kana_operator_dagger(out: *KanaOperator, op: *KanaOperator, err: *KanaError = 0): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, op.elements.len, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    _kana_dagger(op.elements.ptr, op.dim, next.ptr);
+    return _kana_operator_take(out, &next, op.dim);
+}
+
+# Makes `out` the product a b: b is applied first.
+fn kana_operator_multiply(out: *KanaOperator, a: *KanaOperator, b: *KanaOperator, err: *KanaError = 0): i64 {
+    if (a.dim != b.dim) { return _kana_dimension_mismatch(err, a.dim, b.dim); }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, a.elements.len, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    _kana_matmul(a.elements.ptr, b.elements.ptr, a.dim, next.ptr);
+    return _kana_operator_take(out, &next, a.dim);
+}
+
+# KANA_ERR_NONE when a matrix of dimension a b has a size that an i64 holds.
+fn _kana_check_product(a, b, err: *KanaError): i64 {
+    if (b > 0 && a > _KANA_DIM_MAX / b) { return _kana_invalid(err, "dimension {i} × {i} overflows", a, b); }
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` the product a ⊗ b.
+fn kana_operator_tensor_product(out: *KanaOperator, a: *KanaOperator, b: *KanaOperator, err: *KanaError = 0): i64 {
+    var e = _kana_check_product(a.dim, b.dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var dim = a.dim * b.dim;
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, dim * dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var x: *f64 = _kana_f64s(a.elements.ptr);
+    var y: *f64 = _kana_f64s(b.elements.ptr);
+    var to: *f64 = _kana_f64s(next.ptr);
+    var i = 0;
+    while (i < a.dim) {
+        var j = 0;
+        while (j < a.dim) {
+            var ar: f64 = x[2 * (i * a.dim + j)];
+            var ai: f64 = x[2 * (i * a.dim + j) + 1];
+            var k = 0;
+            while (k < b.dim && (ar != 0.0 || ai != 0.0)) {
+                var at = 2 * ((i * b.dim + k) * dim + j * b.dim);
+                var l = 2 * k * b.dim;
+                var end = l + 2 * b.dim;
+                while (l < end) {
+                    to[at] = ar * y[l] - ai * y[l + 1];
+                    to[at + 1] = ar * y[l + 1] + ai * y[l];
+                    at = at + 2;
+                    l = l + 2;
+                }
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return _kana_operator_take(out, &next, dim);
+}
+
+# 1 when a 4 × 4 operator is A ⊗ B for some A and B: each of its four 2 × 2 blocks is then a multiple of one of them.
+# 0 for any other dimension.
+#must_use
+fn kana_operator_is_tensor_product_form(op: *KanaOperator): i64 {
+    if (op.dim != 4) { return 0; }
+    var blocks: f64[32];                         # block (i, j) is the eight f64s from 8 (2 i + j)
+    var m: *f64 = _kana_f64s(op.elements.ptr);
+    var k = 0;
+    while (k < 32) {
+        var row = (k / 16) * 2 + ((k / 4) & 1);
+        var col = ((k / 8) & 1) * 2 + ((k / 2) & 1);
+        blocks[k] = m[2 * (row * 4 + col) + (k & 1)];
+        k = k + 1;
+    }
+    var ref = 0;                                 # the first entry that is not 0, whose block the others are held to
+    while (ref < 16 && _kana_is_small(&blocks + 16 * ref) == 1) { ref = ref + 1; }
+    if (ref == 16) { return 1; }
+    var base = 8 * (ref / 4);
+    var at = 2 * (ref & 3);
+    var rr: f64 = blocks[base + at];
+    var ri: f64 = blocks[base + at + 1];
+    var size: f64 = rr * rr + ri * ri;
+    var b = base + 8;
+    while (b < 32) {
+        var br: f64 = blocks[b + at];
+        var bi: f64 = blocks[b + at + 1];
+        var qr: f64 = (br * rr + bi * ri) / size;
+        var qi: f64 = (bi * rr - br * ri) / size;
+        k = 0;
+        while (k < 8) {
+            var xr: f64 = blocks[base + k];
+            var xi: f64 = blocks[base + k + 1];
+            var d: f64[2];
+            d[0] = blocks[b + k] - (qr * xr - qi * xi);
+            d[1] = blocks[b + k + 1] - (qr * xi + qi * xr);
+            if (_kana_is_small(&d) == 0) { return 0; }
+            k = k + 2;
+        }
+        b = b + 8;
+    }
+    return 1;
+}
+
+# 1 when neither part of the complex number at `p` is past the tolerance.
+#must_use
+fn _kana_is_small(p: *f64): i64 {
+    return f64_abs(p[0]) <= _KANA_SAME_TOLERANCE && f64_abs(p[1]) <= _KANA_SAME_TOLERANCE;
+}
+
+# Measures one qubit of `s` in the basis that the one-qubit unitary `gate` takes to |0⟩ and |1⟩, with the random
+# number r in [0, 1): H for the X basis, and H S† for the Y basis. Puts the bit found at `outcome`, and makes `out`
+# the state after it, turned back to the basis of `s`.
+fn kana_state_measure_in_basis(outcome: *i64, out: *KanaStateVector, s: *KanaStateVector, qubit, gate: *KanaOperator,
+  r: f64, err: *KanaError = 0): i64 {
+    if (gate.dim != 2) { return _kana_dimension_mismatch(err, 2, gate.dim); }
+    if (qubit < 0 || qubit >= s.num_qubits) { return _kana_invalid_qubit(err, qubit, s.num_qubits); }
+    var e = _kana_check_unitary(gate, 2, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var back: f64[8];
+    _kana_dagger(gate.elements.ptr, 2, &back);
+    var turned: KanaStateVector;
+    kana_state_init(&turned, out.amps.owner);
+    e = kana_state_clone(&turned, s, err);
+    if (e == KANA_ERR_NONE) {
+        _kana_apply_gate(turned.amps.ptr, s.num_qubits, &qubit, 1, gate.elements.ptr);
+        e = kana_state_measure_qubit(outcome, &turned, &turned, qubit, r, err);
+        if (e == KANA_ERR_NONE) {
+            _kana_apply_gate(turned.amps.ptr, s.num_qubits, &qubit, 1, &back);
+            _kana_state_take(out, _kana_state_buf(&turned), s.num_qubits);
+        }
+    }
+    kana_state_drop(&turned);
+    return e;
+}
+
+# ── decompositions ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Puts the angles of the one-qubit unitary `op` at `out`: α in (−π/2, π/2] and γ in [0, π], from which
+# kana_operator_from_zyz gives it back.
+fn kana_operator_zyz_decomposition(out: *KanaZyz, op: *KanaOperator, err: *KanaError = 0): i64 {
+    var e = _kana_check_unitary(op, 2, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    return _kana_zyz(out, op.elements.ptr);
+}
+
+# The same of the unitary 2 × 2 matrix `m`.
+fn _kana_zyz(out: *KanaZyz, m: *f64): i64 {
+    # V = e^(−iα) U is in SU(2) for α = arg(det U)/2:
+    # V = [[cos(γ/2) e^(−iσ), −sin(γ/2) e^(−iτ)], [sin(γ/2) e^(iτ), cos(γ/2) e^(iσ)]], σ = (β+δ)/2 and τ = (β−δ)/2.
+    var det_re: f64 = m[0] * m[6] - m[1] * m[7] - (m[2] * m[4] - m[3] * m[5]);
+    var det_im: f64 = m[0] * m[7] + m[1] * m[6] - (m[2] * m[5] + m[3] * m[4]);
+    var arg: f64 = _kana_atan2(det_im, det_re);
+    var alpha: f64 = arg / 2.0;
+    if (alpha <= -_KANA_FRAC_PI_2) { alpha = alpha + _KANA_PI; }         # the other root of det U, also right
+    var s, c = _kana_sin_cos(-alpha);
+    var v: f64[8];
+    var k = 0;
+    while (k < 8) {
+        v[k] = m[k] * c - m[k + 1] * s;
+        v[k + 1] = m[k] * s + m[k + 1] * c;
+        k = k + 2;
+    }
+    # V₁₁ is V₀₀'s conjugate and V₁₀ the negative of V₀₁'s. Both are used, for symmetry.
+    var dr: f64 = 0.5 * (v[6] + v[0]);                                   # cos(γ/2) e^(iσ)
+    var di: f64 = 0.5 * (v[7] - v[1]);
+    var or: f64 = 0.5 * (v[4] - v[2]);                                   # sin(γ/2) e^(iτ)
+    var oi: f64 = 0.5 * (v[5] + v[3]);
+    var half: f64 = _kana_atan2(_kana_hypot(or, oi), _kana_hypot(dr, di));
+    var sigma: f64 = _kana_atan2(di, dr);
+    var tau: f64 = _kana_atan2(oi, or);
+    out.global_phase = alpha;
+    out.beta = sigma + tau;
+    out.gamma = 2.0 * half;
+    out.delta = sigma - tau;
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` the one-qubit unitary e^(iα) Rz(β) Ry(γ) Rz(δ), α being `global_phase`.
+fn kana_operator_from_zyz(out: *KanaOperator, global_phase: f64, beta: f64, gamma: f64, delta: f64,
+  err: *KanaError = 0): i64 {
+    var s, c = _kana_sin_cos(gamma / 2.0);
+    var sigma: f64 = (beta + delta) / 2.0;
+    var tau: f64 = (beta - delta) / 2.0;
+    var s0, c0 = _kana_sin_cos(global_phase - sigma);
+    var s1, c1 = _kana_sin_cos(global_phase - tau);
+    var s2, c2 = _kana_sin_cos(global_phase + tau);
+    var s3, c3 = _kana_sin_cos(global_phase + sigma);
+    return _kana_operator_2x2(out, c * c0, c * s0, -s * c1, -s * s1, s * c2, s * s2, c * c3, c * s3, err);
+}
+
+# Puts Bell's magic basis at `b`, its columns (|00⟩+|11⟩)/√2, i(|00⟩−|11⟩)/√2, i(|01⟩+|10⟩)/√2 and (|01⟩−|10⟩)/√2. In it
+# SU(2)⊗SU(2) is SO(4), and XX, YY and ZZ are diagonal.
+fn _kana_magic_basis(b: *f64): i64 {
+    var s: f64 = _KANA_FRAC_1_SQRT_2;
+    memset(b, 0, 256);
+    b[0] = s;
+    b[3] = s;
+    b[13] = s;
+    b[14] = s;
+    b[21] = s;
+    b[22] = -s;
+    b[24] = s;
+    b[27] = -s;
+    return 0;
+}
+
+# The multiples of the imaginary part that the real part is mixed with, in the order they are tried.
+#must_use
+#pure
+fn _kana_kak_mix(k): f64 {
+    if (k == 0) { return 0.6180339887498948; }
+    if (k == 1) { return 1.324717957244746; }
+    if (k == 2) { return 0.2679491924311227; }
+    if (k == 3) { return 2.23606797749979; }
+    return 0.1155245300933244;
+}
+
+# Puts the eigenvalues, KanaComplexes, of the 4 × 4 symmetric unitary `m` at `out`. Its real and imaginary parts are
+# real symmetric matrices that commute, so a mix of the two has the eigenvectors of both, and they make m diagonal.
+# One mix may have equal eigenvalues where m has not; then the next is tried.
+fn _kana_symmetric_unitary_eigenvalues(out: *f64, m: *f64, err: *KanaError): i64 {
+    var best: f64 = F64_INFINITY;
+    var mix = 0;
+    while (mix < 5 && best >= _KANA_HERMITIAN_TOLERANCE) {
+        var c: f64 = _kana_kak_mix(mix);
+        var real: f64[32];
+        var k = 0;
+        while (k < 32) {
+            real[k] = m[k] + c * m[k + 1];
+            real[k + 1] = 0.0;
+            k = k + 2;
+        }
+        var eig: KanaEigen;
+        _kana_eigen_init(&eig, 0);
+        if (_kana_hermitian_eigen(&eig, &real, 4, 1) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+        var p: *f64 = _kana_f64s(eig.vectors.ptr);
+        var diag: f64[8];
+        var off: f64 = 0.0;
+        k = 0;
+        while (k < 16) {
+            var i = k / 4;
+            var j = k & 3;
+            var re: f64 = 0.0;
+            var im: f64 = 0.0;
+            var l = 0;
+            while (l < 16) {
+                var w: f64 = p[2 * ((l / 4) * 4 + i)] * p[2 * ((l & 3) * 4 + j)];
+                re = re + w * m[2 * l];
+                im = im + w * m[2 * l + 1];
+                l = l + 1;
+            }
+            if (i == j) {
+                diag[2 * i] = re;
+                diag[2 * i + 1] = im;
+            } else {
+                off = _kana_max(off, _kana_hypot(re, im));
+            }
+            k = k + 1;
+        }
+        _kana_eigen_drop(&eig);
+        if (off < best) {
+            best = off;
+            memcpy(out, &diag, 64);
+        }
+        mix = mix + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# Takes the interaction (x, y, z) at `out` into the canonical Weyl chamber, by what leaves the gate the same up to gates
+# on one qubit: moving one by π/2, changing two signs, and changing their order.
+fn _kana_weyl_canonical(out: *KanaKak): i64 {
+    var v: *f64 = _kana_f64s(out);
+    var k = 0;
+    while (k < 3) {
+        var x: f64 = v[k];
+        x = x - _KANA_FRAC_PI_2 * _kana_round(x / _KANA_FRAC_PI_2);
+        var at = k;
+        while (at > 0 && f64_abs(x) > f64_abs(v[at - 1])) {
+            v[at] = v[at - 1];
+            at = at - 1;
+        }
+        v[at] = x;
+        k = k + 1;
+    }
+    var flip0 = v[0] < 0.0;
+    var flip1 = v[1] < 0.0;
+    if (flip0) { v[0] = -v[0]; }
+    if (flip1) { v[1] = -v[1]; }
+    if (flip0 != flip1) { v[2] = -v[2]; }
+    k = 0;
+    while (k < 3) {
+        var size: f64 = f64_abs(v[k]);
+        if (size < _KANA_KAK_TOLERANCE) {
+            v[k] = 0.0;
+        } elif (f64_abs(size - _KANA_FRAC_PI_4) < _KANA_KAK_TOLERANCE) {
+            v[k] = _kana_copysign(_KANA_FRAC_PI_4, v[k]);
+        }
+        k = k + 1;
+    }
+    if (v[0] == _KANA_FRAC_PI_4 && v[2] < 0.0) { v[2] = -v[2]; }
+    return 0;
+}
+
+# Puts the canonical interaction of the two-qubit unitary `op`, and the CNOTs it needs, at `out`:
+#
+# - 0: a product of two one-qubit gates
+# - 1: the same as a CNOT up to such gates, (π/4, 0, 0)
+# - 2: z is 0, as of an iSWAP, a controlled phase or a √CNOT
+# - 3: anything else, as a SWAP or a √SWAP
+#
+# The interaction comes from the spectrum of m = U_Bᵀ U_B, U_B being the gate made to have determinant 1, in the magic
+# basis (Makhlin's invariants), and the count is Shende, Bullock and Markov's, PRA 69, 062321 (2004). An interaction
+# within 1e-9 of 0 or π/4 is taken for it. The gates on one qubit are not worked out.
+fn kana_operator_kak_decomposition(out: *KanaKak, op: *KanaOperator, err: *KanaError = 0): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::operator::kak_decomposition");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var e = _kana_check_unitary(op, 4, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var det: KanaComplex;
+    _kana_determinant4(&det, op.elements.ptr);
+    # Any fourth root will do: a factor i^k moves every coefficient by a multiple of π/2.
+    var arg: f64 = _kana_atan2(det.im, det.re);
+    var s, c = _kana_sin_cos(-arg / 4.0);
+    var u: f64[32];
+    var from: *f64 = _kana_f64s(op.elements.ptr);
+    var k = 0;
+    while (k < 32) {
+        u[k] = from[k] * c - from[k + 1] * s;
+        u[k + 1] = from[k] * s + from[k + 1] * c;
+        k = k + 2;
+    }
+    var b: f64[32];
+    var bd: f64[32];
+    var t: f64[32];
+    var ub: f64[32];
+    _kana_magic_basis(&b);
+    _kana_dagger(&b, 4, &bd);
+    _kana_matmul(&bd, &u, 4, &t);
+    _kana_matmul(&t, &b, 4, &ub);
+    k = 0;
+    while (k < 16) {
+        var to = 2 * ((k & 3) * 4 + k / 4);
+        t[to] = ub[2 * k];
+        t[to + 1] = ub[2 * k + 1];
+        k = k + 1;
+    }
+    var m: f64[32];
+    _kana_matmul(&t, &ub, 4, &m);
+    # m has the eigenvalues e^(2iθ), θ = (x−y+z, −x+y+z, x+y−z, −x−y−z).
+    var l: f64[8];
+    e = _kana_symmetric_unitary_eigenvalues(&l, &m, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var t0: f64 = _kana_atan2(l[1], l[0]);
+    var t1: f64 = _kana_atan2(l[3], l[2]);
+    var t2: f64 = _kana_atan2(l[5], l[4]);
+    out.x = (t0 + t2) / 4.0;
+    out.y = (t1 + t2) / 4.0;
+    out.z = (t0 + t1) / 4.0;
+    _kana_weyl_canonical(out);
+    out.cnot_count = 3;
+    if (out.z == 0.0) { out.cnot_count = 2; }
+    if (out.x == _KANA_FRAC_PI_4 && out.y == 0.0 && out.z == 0.0) { out.cnot_count = 1; }
+    if (out.x == 0.0 && out.y == 0.0 && out.z == 0.0) { out.cnot_count = 0; }
+    return KANA_ERR_NONE;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the operator as JSON to `out`. Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+fn kana_operator_to_json(op: *KanaOperator, out: *KanaBuf): i64 {
+    return _kana_json_put_numbers(out, "elements", _kana_operator_buf(op), "dim", op.dim);
+}
+
+# Fills `out`, a new operator, from the node `v`, unchecked but for its shape as JSON.
+fn _kana_json_operator(r: *KanaJson, v, out: *KanaOperator): i64 {
+    out.dim = _kana_json_numbers(r, v, "elements", _kana_operator_buf(out), "dim");
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as the JSON of an operator into `out`, and checks it as kana_operator_new does.
+fn kana_operator_from_json(out: *KanaOperator, p, n, err: *KanaError = 0): i64 {
+    var r: KanaJson;
+    var read: KanaOperator;
+    kana_operator_init(&read, out.elements.owner);
+    _kana_json_operator(&r, _kana_json_open(&r, p, n, err), &read);
+    var e = _kana_json_close(&r);
+    if (e == KANA_ERR_NONE) {
+        e = kana_operator_new(out, read.dim, read.elements.ptr, read.elements.len, err);
+        if (e != KANA_ERR_NONE && e != KANA_ERR_OUT_OF_MEMORY) { e = _kana_json_invalid(err); }
+    }
+    kana_operator_drop(&read);
+    return e;
+}
+
+# ── sparse operators ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# One entry of a sparse operator.
+struct KanaSparseEntry { row; col; re: f64; im: f64; }
+
+# An operator by its entries that are not 0, in any order. Two for one place are summed. It owns them: call
+# kana_sparse_init on a new one before anything else, and kana_sparse_drop when done with it.
+struct KanaSparseOperator {
+    entries: KanaBuf;          # KanaSparseEntries
+    dim;
+}
+
+# Makes `op` a new sparse operator with no entry, its memory to come from the Allocator `owner` (0: the freelist).
+fn kana_sparse_init(op: *KanaSparseOperator, owner = 0): i64 {
+    op.dim = 0;
+    return kana_buf_init(_kana_sparse_buf(op), owner);
+}
+
+# Frees what `op` holds and leaves it with no entry, with the same owner.
+fn kana_sparse_drop(op: *KanaSparseOperator): i64 {
+    op.dim = 0;
+    return kana_buf_drop(_kana_sparse_buf(op));
+}
+
+# The entries' buffer inside `op`.
+#must_use
+fn _kana_sparse_buf(op: *KanaSparseOperator): *KanaBuf {
+    return op;
+}
+
+# Entry k of `op`, which has it.
+#must_use
+fn _kana_sparse_at(op: *KanaSparseOperator, k): *KanaSparseEntry {
+    return op.entries.ptr + k * sizeof(KanaSparseEntry);
+}
+
+# Gives `out` the entries in `next` in place of its own.
+fn _kana_sparse_take(out: *KanaSparseOperator, next: *KanaBuf, dim): i64 {
+    out.dim = dim;
+    return _kana_buf_move(_kana_sparse_buf(out), next);
+}
+
+# Makes `out` a copy of `op`.
+fn kana_sparse_clone(out: *KanaSparseOperator, op: *KanaSparseOperator, err: *KanaError = 0): i64 {
+    return _kana_sparse_copy(out, op.dim, op.entries.ptr, op.entries.len, err);
+}
+
+# Makes `out` the sparse operator with the `n` entries at `entries`, unchecked.
+fn _kana_sparse_copy(out: *KanaSparseOperator, dim, entries, n, err: *KanaError): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.entries.owner);
+    if (_kana_buf_append(&next, entries, n, sizeof(KanaSparseEntry)) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return _kana_sparse_take(out, &next, dim);
+}
+
+# Makes `out` the sparse operator of dimension `dim` with the `n` KanaSparseEntries at `entries`, each inside it and
+# finite.
+fn kana_sparse_new(out: *KanaSparseOperator, dim, entries: *KanaSparseEntry, n, err: *KanaError = 0): i64 {
+    if (dim <= 0) { return _kana_invalid(err, "operator dimension must be > 0"); }
+    if (n < 0) { return _kana_invalid(err, "a count must not be negative, got {i}", n); }
+    var at: *KanaSparseEntry = entries;
+    var k = 0;
+    while (k < n) {
+        if (at.row < 0 || at.row >= dim || at.col < 0 || at.col >= dim) {
+            return _kana_invalid(err, "entry ({i}, {i}) out of bounds for dim {i}", at.row, at.col, dim);
+        }
+        if (_kana_finite2(at.re, at.im) == 0) {
+            return _kana_invalid(err, "entry ({i}, {i}) is not finite", at.row, at.col);
+        }
+        at = at + 1;
+        k = k + 1;
+    }
+    return _kana_sparse_copy(out, dim, entries, n, err);
+}
+
+# Appends an entry to `b`.
+#must_use
+fn _kana_sparse_put(b: *KanaBuf, row, col, re: f64, im: f64): i64 {
+    var entry: KanaSparseEntry;
+    entry.row = row;
+    entry.col = col;
+    entry.re = re;
+    entry.im = im;
+    return _kana_buf_append(b, &entry, 1, sizeof(KanaSparseEntry));
+}
+
+# Makes `out` the sparse form of `op`, without the entries whose parts are both within KANA_NORM_TOLERANCE of 0.
+fn kana_sparse_from_dense(out: *KanaSparseOperator, op: *KanaOperator, err: *KanaError = 0): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.entries.owner);
+    var m: *f64 = _kana_f64s(op.elements.ptr);
+    var e = KANA_ERR_NONE;
+    var k = 0;
+    while (k < op.elements.len && e == KANA_ERR_NONE) {
+        var re: f64 = m[2 * k];
+        var im: f64 = m[2 * k + 1];
+        if (f64_abs(re) > KANA_NORM_TOLERANCE || f64_abs(im) > KANA_NORM_TOLERANCE) {
+            e = _kana_sparse_put(&next, k / op.dim, k % op.dim, re, im);
+        }
+        k = k + 1;
+    }
+    if (e != KANA_ERR_NONE) {
+        kana_buf_drop(&next);
+        return _kana_no_memory(err);
+    }
+    return _kana_sparse_take(out, &next, op.dim);
+}
+
+# Makes `out` the sparse form of `op`: kana_sparse_from_dense by its other name.
+fn kana_operator_to_sparse(out: *KanaSparseOperator, op: *KanaOperator, err: *KanaError = 0): i64 {
+    return kana_sparse_from_dense(out, op, err);
+}
+
+# Makes `out` the dense form of `op`.
+fn kana_sparse_to_dense(out: *KanaOperator, op: *KanaSparseOperator, err: *KanaError = 0): i64 {
+    if (op.dim > _KANA_DIM_MAX) { return _kana_invalid(err, "operator dimension {i} overflows", op.dim); }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, op.dim * op.dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var to: *f64 = _kana_f64s(next.ptr);
+    var k = 0;
+    while (k < op.entries.len) {
+        var x: *KanaSparseEntry = _kana_sparse_at(op, k);
+        var at = 2 * (x.row * op.dim + x.col);
+        to[at] = to[at] + x.re;
+        to[at + 1] = to[at + 1] + x.im;
+        k = k + 1;
+    }
+    return _kana_operator_take(out, &next, op.dim);
+}
+
+# The sparse operator's dimension.
+#must_use
+fn kana_sparse_dim(op: *KanaSparseOperator): i64 {
+    return op.dim;
+}
+
+# How many entries the sparse operator has.
+#must_use
+fn kana_sparse_nnz(op: *KanaSparseOperator): i64 {
+    return op.entries.len;
+}
+
+# Makes `out` the state op|s⟩. KANA_ERR_NOT_UNITARY when that is not normalized.
+fn kana_sparse_apply(out: *KanaStateVector, op: *KanaSparseOperator, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    if (op.dim != s.amps.len) { return _kana_dimension_mismatch(err, op.dim, s.amps.len); }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.amps.owner);
+    if (_kana_buf_zeroed(&next, op.dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var from: *f64 = _kana_f64s(s.amps.ptr);
+    var to: *f64 = _kana_f64s(next.ptr);
+    var k = 0;
+    while (k < op.entries.len) {
+        var m: *KanaSparseEntry = _kana_sparse_at(op, k);
+        var xr: f64 = from[2 * m.col];
+        var xi: f64 = from[2 * m.col + 1];
+        var at = 2 * m.row;
+        to[at] = to[at] + (m.re * xr - m.im * xi);
+        to[at + 1] = to[at + 1] + (m.re * xi + m.im * xr);
+        k = k + 1;
+    }
+    return _kana_state_applied(out, &next, s.num_qubits, err);
+}
+
+# Lists the entries of `op` by row, each row's in the order they are in: `order` gets their numbers, and row i's are
+# those from start[i] to start[i + 1] − 1. `start` has dim + 1 words, all 0.
+fn _kana_sparse_rows(op: *KanaSparseOperator, start: *i64, order: *i64): i64 {
+    var k = 0;
+    while (k < op.entries.len) {
+        var row = _kana_sparse_at(op, k).row;
+        start[row + 1] = start[row + 1] + 1;
+        k = k + 1;
+    }
+    var i = 0;
+    while (i < op.dim) {
+        start[i + 1] = start[i + 1] + start[i];
+        i = i + 1;
+    }
+    k = op.entries.len;
+    # From the last back, each row is filled from its end, which leaves its start's count where the row before it ends.
+    while (k > 0) {
+        k = k - 1;
+        var at = _kana_sparse_at(op, k).row;
+        start[at + 1] = start[at + 1] - 1;
+        order[start[at + 1]] = k;
+    }
+    i = 0;
+    while (i < op.dim) {
+        start[i] = start[i + 1];
+        i = i + 1;
+    }
+    start[op.dim] = op.entries.len;
+    return 0;
+}
+
+# A raw address as that of words.
+#must_use
+fn _kana_words(p): *i64 {
+    return p;
+}
+
+# Makes `out` the product a b, without the entries whose parts are both within KANA_NORM_TOLERANCE of 0. It takes a
+# number of steps proportional to the products of entries, and memory to `dim`.
+fn kana_sparse_multiply(out: *KanaSparseOperator, a: *KanaSparseOperator, b: *KanaSparseOperator,
+  err: *KanaError = 0): i64 {
+    if (a.dim != b.dim) { return _kana_dimension_mismatch(err, a.dim, b.dim); }
+    var dim = a.dim;
+    if (dim > _KANA_BUF_MAX) { return _kana_no_memory(err); }
+    var work: KanaBuf;                           # dim words six times over and two more, and one for each entry
+    var next: KanaBuf;
+    kana_buf_init(&work, out.entries.owner);
+    kana_buf_init(&next, out.entries.owner);
+    if (_kana_buf_zeroed(&work, 7 * dim + 2 + a.entries.len + b.entries.len, 8) != KANA_ERR_NONE) {
+        return _kana_no_memory(err);
+    }
+    var a_start: *i64 = _kana_words(work.ptr);
+    var b_start: *i64 = a_start + dim + 1;
+    var seen: *i64 = b_start + dim + 1;          # the row that last had a product in this column, plus 1
+    var columns: *i64 = seen + dim;              # the columns that this row has products in
+    var scratch: *i64 = columns + dim;
+    var sums = scratch + dim;                    # a KanaComplex for each column
+    var acc: *f64 = _kana_f64s(sums);
+    var a_order: *i64 = _kana_words(work.ptr + 8 * (7 * dim + 2));
+    var b_order: *i64 = a_order + a.entries.len;
+    _kana_sparse_rows(a, a_start, a_order);
+    _kana_sparse_rows(b, b_start, b_order);
+    var e = KANA_ERR_NONE;
+    var i = 0;
+    while (i < dim && e == KANA_ERR_NONE) {
+        var count = 0;
+        var p = a_start[i];
+        while (p < a_start[i + 1]) {
+            var x: *KanaSparseEntry = _kana_sparse_at(a, a_order[p]);
+            var q = b_start[x.col];
+            while (q < b_start[x.col + 1]) {
+                var y: *KanaSparseEntry = _kana_sparse_at(b, b_order[q]);
+                var j = y.col;
+                if (seen[j] != i + 1) {
+                    seen[j] = i + 1;
+                    columns[count] = j;
+                    count = count + 1;
+                    acc[2 * j] = 0.0;
+                    acc[2 * j + 1] = 0.0;
+                }
+                acc[2 * j] = acc[2 * j] + (x.re * y.re - x.im * y.im);
+                acc[2 * j + 1] = acc[2 * j + 1] + (x.re * y.im + x.im * y.re);
+                q = q + 1;
+            }
+            p = p + 1;
+        }
+        sort_stable_words(columns, count, scratch, 0, 0);
+        var k = 0;
+        while (k < count) {
+            var re: f64 = acc[2 * columns[k]];
+            var im: f64 = acc[2 * columns[k] + 1];
+            if (f64_abs(re) > KANA_NORM_TOLERANCE || f64_abs(im) > KANA_NORM_TOLERANCE) {
+                e = e | _kana_sparse_put(&next, i, columns[k], re, im);
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    kana_buf_drop(&work);
+    if (e != KANA_ERR_NONE) {
+        kana_buf_drop(&next);
+        return _kana_no_memory(err);
+    }
+    return _kana_sparse_take(out, &next, dim);
+}
+
+# Makes `out` the product a ⊗ b.
+fn kana_sparse_tensor_product(out: *KanaSparseOperator, a: *KanaSparseOperator, b: *KanaSparseOperator,
+  err: *KanaError = 0): i64 {
+    if (b.dim > 0 && a.dim > 0x7FFFFFFFFFFFFFFF / b.dim) {
+        return _kana_invalid(err, "dimension {i} × {i} overflows", a.dim, b.dim);
+    }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.entries.owner);
+    var e = KANA_ERR_NONE;
+    var i = 0;
+    while (i < a.entries.len && e == KANA_ERR_NONE) {
+        var x: *KanaSparseEntry = _kana_sparse_at(a, i);
+        var j = 0;
+        while (j < b.entries.len && e == KANA_ERR_NONE) {
+            var y: *KanaSparseEntry = _kana_sparse_at(b, j);
+            e = _kana_sparse_put(&next, x.row * b.dim + y.row, x.col * b.dim + y.col, x.re * y.re - x.im * y.im,
+              x.re * y.im + x.im * y.re);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if (e != KANA_ERR_NONE) {
+        kana_buf_drop(&next);
+        return _kana_no_memory(err);
+    }
+    return _kana_sparse_take(out, &next, a.dim * b.dim);
+}

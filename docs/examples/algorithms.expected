@@ -1,0 +1,6 @@
+constant function: 00
+balanced function: 10
+after the transform of |000>, P(101) = 0.1250
+after its inverse, P(000) = 1.0000
+Grover finds 11
+the ansatz is most often 00, with P = 0.8284

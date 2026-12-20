@@ -1,0 +1,601 @@
+# entanglement.tcyr — 1.1.1's tests of entanglement.rs: density matrices, measures, distances and noise channels.
+
+include "tests/library.cyr"
+
+const R = 0.7071067811865476;        # 1/√2
+
+# The most a value may be off that is worked out from eigenvalues of size 1.
+const CLOSE = 0.000000000000002;
+
+# Makes `rho` the density matrix of Bell's state `which`.
+fn bell(rho: *KanaDensityMatrix, which): i64 {
+    var a: f64[8];
+    _kana_bell(&a, which);
+    return ok(kana_density_from_pure_state(rho, &a, 4), "a Bell state's matrix");
+}
+
+# Makes `rho` the matrix of the pure state with one amplitude, 1 at i, of `dim`.
+fn basis(rho: *KanaDensityMatrix, dim, i): i64 {
+    var a: *f64 = floats(2 * dim);
+    a[2 * i] = 1.0;
+    return ok(kana_density_from_pure_state(rho, a, dim), "a basis state's matrix");
+}
+
+# The entropy of `rho`.
+fn entropy(rho: *KanaDensityMatrix): f64 {
+    var s: f64 = F64_NAN;
+    ok(kana_density_von_neumann_entropy(&s, rho), "an entropy");
+    return s;
+}
+
+# The fidelity of two states.
+fn fidelity(a: *KanaDensityMatrix, b: *KanaDensityMatrix): f64 {
+    var f: f64 = F64_NAN;
+    ok(kana_state_fidelity(&f, a, b), "a fidelity");
+    return f;
+}
+
+# Trace, purity, entropy and reduced states.
+# rust src/entanglement.rs: test_pure_state_density_matrix, test_pure_state_purity, test_partial_trace
+# rust src/entanglement.rs: test_von_neumann_entropy_pure, test_von_neumann_entropy_mixed
+# rust src/entanglement.rs: test_incompatible_partial_trace
+# rust src/entanglement.rs: test_von_neumann_entropy_4x4_pure, test_von_neumann_entropy_4x4_bell
+# rust src/entanglement.rs: test_eigenvalues_maximally_mixed_2x2, test_hermitian_eigenvalues_complex_entries
+fn matrices() {
+    test_group("density matrices");
+    var rho: KanaDensityMatrix;
+    var part: KanaDensityMatrix;
+    var tr: KanaComplex;
+    kana_density_init(&rho);
+    kana_density_init(&part);
+    basis(&rho, 2, 0);
+    kana_density_trace(&tr, &rho);
+    assert(tr.re == 1.0 && tr.im == 0.0, "of trace 1");
+    assert_same(kana_density_purity(&rho), 1.0, "pure");
+    assert_same(entropy(&rho), 0.0, "of entropy 0");
+    var a: f64[4];
+    a[0] = 0.6;
+    a[1] = 0.0;
+    a[2] = 0.0;
+    a[3] = 0.8;
+    ok(kana_density_from_pure_state(&rho, &a, 2), "0.6|0⟩ + 0.8i|1⟩");
+    assert_entry(kana_density_elements(&rho), 2, 0, 1, 0.0, -0.48, 0.0000000000000001, "ρ₀₁ = α β*");
+    assert_entry(kana_density_elements(&rho), 2, 1, 0, 0.0, 0.48, 0.0000000000000001, "ρ₁₀ its conjugate");
+    bell(&rho, KANA_BELL_PHI_PLUS);
+    assert_near(entropy(&rho), 0.0, 0.00000000000002, "a Bell state is pure");
+    ok(kana_density_partial_trace_b(&part, &rho, 2, 2), "its first qubit");
+    assert_eq(kana_density_dim(&part), 2, "alone");
+    assert_entry(kana_density_elements(&part), 2, 0, 0, 0.5, 0.0, 0.0000000000000002, "is I/2");
+    assert_entry(kana_density_elements(&part), 2, 1, 1, 0.5, 0.0, 0.0000000000000002, "... both");
+    assert_entry(kana_density_elements(&part), 2, 0, 1, 0.0, 0.0, 0.0, "... and nothing else");
+    assert_near(entropy(&part), 1.0, CLOSE, "of one bit");
+    refused(kana_density_partial_trace_b(&part, &rho, 3, 2), KANA_ERR_INCOMPATIBLE_SUBSYSTEMS, "3 × 2 is not 4");
+    refused(kana_density_partial_trace_b(&part, &rho, -2, -2), KANA_ERR_INCOMPATIBLE_SUBSYSTEMS, "nor is -2 × -2");
+    refused(kana_density_partial_trace_b(&part, &rho, 1 << 40, 1 << 40), KANA_ERR_INVALID_PARAMETER, "2^80");
+    basis(&rho, 4, 0);
+    assert_same(entropy(&rho), 0.0, "|00⟩ has no entropy");
+    var m: *f64 = floats(8);
+    m[0] = 2.0;
+    m[3] = 1.0;
+    m[5] = -1.0;
+    m[6] = 2.0;
+    ok(kana_density_new(&rho, 2, m, 4), "[[2, i], [-i, 2]]");
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(kana_density_hermitian_eigenvalues(&b, &rho), "its eigenvalues");
+    var l: *f64 = _kana_f64s(b.ptr);
+    assert(b.len == 2 && l[0] == 3.0 && l[1] == 1.0, "3 and 1");
+    kana_buf_drop(&b);
+    var z: KanaComplex;
+    assert_eq(kana_density_element(&z, &rho, 2, 0), 0, "no element outside");
+    kana_density_drop(&rho);
+    kana_density_drop(&part);
+    return 0;
+}
+
+# What is a state's matrix, and what is not.
+# rust src/entanglement.rs: test_density_matrix_validation
+fn validated() {
+    test_group("what is a state's matrix");
+    var rho: KanaDensityMatrix;
+    var err: KanaError;
+    kana_density_init(&rho);
+    kana_error_init(&err);
+    var m: *f64 = floats(8);
+    m[0] = F64_NAN;
+    refused(kana_density_new(&rho, 2, m, 4, &err), KANA_ERR_INVALID_PARAMETER, "a NaN");
+    assert_streq(text_of(&err), "invalid parameter: density matrix element (0, 0) is not finite", "... is named");
+    refused(kana_density_new(&rho, 0x7FFFFFFFFFFFFFFF, m, 0), KANA_ERR_INVALID_PARAMETER, "the largest dimension");
+    refused(kana_density_new(&rho, -2, m, 4), KANA_ERR_INVALID_PARAMETER, "a negative one");
+    refused(kana_density_new(&rho, 2, m, 3), KANA_ERR_DIMENSION_MISMATCH, "three elements");
+    bell(&rho, KANA_BELL_PSI_MINUS);
+    ok(kana_density_validate(&rho), "a Bell state's is one");
+    ok(kana_tomography_single_qubit(&rho, F64_NAN, 0.0, 0.0), "from a NaN");
+    refused(kana_density_validate(&rho), KANA_ERR_INVALID_PARAMETER, "is none");
+    ok(kana_tomography_single_qubit(&rho, 0.0, 0.0, 1.5), "from outside the ball");
+    refused(kana_density_validate(&rho, &err), KANA_ERR_INVALID_PARAMETER, "is none");
+    assert_streq(text_of(&err), "invalid parameter: eigenvalue 1 = -0.25 < 0 (not positive semi-definite)",
+      "... says why");
+    m[0] = 0.5;
+    m[1] = 0.1;
+    m[6] = 0.5;
+    m[7] = -0.1;
+    ok(kana_density_new(&rho, 2, m, 4), "with a complex diagonal");
+    refused(kana_density_validate(&rho, &err), KANA_ERR_INVALID_PARAMETER, "is none");
+    assert_streq(text_of(&err), "invalid parameter: not Hermitian at (0,0): (0.5,0.1) vs conj (0.5,0.1)",
+      "... says where");
+    m[1] = 0.0;
+    m[7] = 0.0;
+    m[0] = 0.75;
+    ok(kana_density_new(&rho, 2, m, 4), "of trace 1.25");
+    refused(kana_density_validate(&rho, &err), KANA_ERR_INVALID_PARAMETER, "is none");
+    assert_streq(text_of(&err), "invalid parameter: trace = (1.25, 0), expected (1, 0)", "... says so");
+    kana_error_drop(&err);
+    kana_density_drop(&rho);
+    return 0;
+}
+
+# The concurrence of pure states, and the entanglement of formation it gives.
+# rust src/entanglement.rs: test_bell_state_entanglement, test_product_state_no_entanglement
+# rust src/entanglement.rs: test_bell_states_maximally_entangled, test_concurrence_wrong_length
+# rust src/entanglement.rs: test_entanglement_of_formation
+# rust tests/integration.rs: test_entanglement_detection
+fn concurrence() {
+    test_group("concurrence");
+    var a: f64[8];
+    kana_bell_phi_plus(&a);
+    assert(a[0] == R && a[6] == R && a[2] == 0.0 && a[4] == 0.0, "|Φ+⟩");
+    assert_near(kana_concurrence_pure(&a, 4), 1.0, 0.0000000000000003, "... is 1");
+    kana_bell_phi_minus(&a);
+    assert(a[0] == R && a[6] == -R, "|Φ−⟩");
+    assert_near(kana_concurrence_pure(&a, 4), 1.0, 0.0000000000000003, "... is 1");
+    kana_bell_psi_plus(&a);
+    assert(a[2] == R && a[4] == R && a[0] == 0.0, "|Ψ+⟩");
+    assert_near(kana_concurrence_pure(&a, 4), 1.0, 0.0000000000000003, "... is 1");
+    kana_bell_psi_minus(&a);
+    assert(a[2] == R && a[4] == -R, "|Ψ−⟩");
+    assert_near(kana_concurrence_pure(&a, 4), 1.0, 0.0000000000000003, "... is 1");
+    memset(&a, 0, 64);
+    a[0] = 1.0;
+    assert_same(kana_concurrence_pure(&a, 4), 0.0, "|00⟩ has none");
+    assert_same(kana_concurrence_pure(&a, 2), 0.0, "nor has what is no pair of qubits");
+    assert_near(kana_entanglement_of_formation(1.0), 1.0, 0.0000000000000003, "1 is one whole bit");
+    assert_same(kana_entanglement_of_formation(0.0), 0.0, "0 is none");
+    assert_near(kana_entanglement_of_formation(1.0000000000000002), 1.0, 0.0000000000000003, "just past 1 too");
+    assert_eq(f64_is_nan(kana_entanglement_of_formation(F64_NAN)), 1, "a NaN is no answer");
+    return 0;
+}
+
+# The Schmidt coefficients of states whose own are known, and of pseudo-random products.
+# rust src/entanglement.rs: test_schmidt_product_state, test_schmidt_bell_state, test_schmidt_rank
+# rust src/entanglement.rs: test_schmidt_dimension_mismatch, test_schmidt_complex_and_rectangular
+# rust src/entanglement.rs: test_schmidt_rank_of_random_product_states
+fn schmidt() {
+    test_group("Schmidt coefficients");
+    var c: KanaBuf;
+    var n: i64[1];
+    kana_buf_init(&c);
+    var a: *f64 = floats(128);
+    a[0] = 1.0;
+    ok(kana_schmidt_decomposition(&c, a, 4, 2, 2), "|00⟩");
+    assert(c.len == 1 && load64(c.ptr) == load64(a), "has one, 1");
+    kana_bell_phi_plus(a);
+    ok(kana_schmidt_decomposition(&c, a, 4, 2, 2), "a Bell state");
+    var l: *f64 = _kana_f64s(c.ptr);
+    assert(c.len == 2 && l[0] == R && l[1] == R, "has two, 1/√2");
+    ok(kana_schmidt_rank(&n, a, 4, 2, 2), "its rank");
+    assert_eq(n[0], 2, "is 2");
+    refused(kana_schmidt_decomposition(&c, a, 2, 2, 2), KANA_ERR_DIMENSION_MISMATCH, "two amplitudes");
+    refused(kana_schmidt_decomposition(&c, a, 4, 1 << 62, 4), KANA_ERR_INVALID_PARAMETER, "2^64");
+    refused(kana_schmidt_decomposition(&c, a, 4, -2, -2), KANA_ERR_INCOMPATIBLE_SUBSYSTEMS, "-2 × -2");
+    var s: KanaStateVector;
+    var rho: KanaDensityMatrix;
+    var part: KanaDensityMatrix;
+    var e: KanaBuf;
+    kana_state_init(&s);
+    kana_density_init(&rho);
+    kana_density_init(&part);
+    kana_buf_init(&e);
+    random_seed(3);
+    random_state(&s, 3);
+    ok(kana_density_from_pure_state(&rho, kana_state_amplitudes(&s), 8), "its matrix");
+    var db = 1;
+    while (db <= 8) {
+        var da = 8 / db;
+        ok(kana_schmidt_decomposition(&c, kana_state_amplitudes(&s), 8, da, db), "three qubits in two parts");
+        var least = da;
+        if (db < da) { least = db; }
+        assert_eq(c.len, least, "as many as the smaller part has states");
+        ok(kana_density_partial_trace_b(&part, &rho, da, db), "the first part");
+        ok(kana_density_hermitian_eigenvalues(&e, &part), "its eigenvalues");
+        l = _kana_f64s(c.ptr);
+        var total: f64 = 0.0;
+        var k = 0;
+        while (k < c.len) {
+            assert_near(l[k] * l[k], load64(e.ptr + 8 * k), CLOSE, "are the squares");
+            total = total + l[k] * l[k];
+            k = k + 1;
+        }
+        assert_near(total, 1.0, CLOSE, "which add up to 1");
+        db = 2 * db;
+    }
+    random_seed(11);
+    var t: KanaStateVector;
+    kana_state_init(&t);
+    var k = 0;
+    while (k < 12) {
+        random_state(&s, 1 + k % 3);
+        random_state(&t, 1 + k / 4);
+        var da = kana_state_dimension(&s);
+        db = kana_state_dimension(&t);
+        ok(kana_state_tensor_product(&s, &s, &t), "a product");
+        ok(kana_schmidt_rank(&n, kana_state_amplitudes(&s), da * db, da, db), "its rank");
+        assert_eq(n[0], 1, "is 1");
+        k = k + 1;
+    }
+    kana_buf_drop(&c);
+    kana_buf_drop(&e);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    kana_density_drop(&rho);
+    kana_density_drop(&part);
+    return 0;
+}
+
+# A state from its expectation values, and those from counts.
+# rust src/entanglement.rs: test_tomography_zero_state, test_tomography_plus_state, test_tomography_maximally_mixed
+# rust src/entanglement.rs: test_estimate_pauli_expectations, test_estimate_pauli_large_counts
+fn tomography() {
+    test_group("tomography");
+    var rho: KanaDensityMatrix;
+    kana_density_init(&rho);
+    ok(kana_tomography_single_qubit(&rho, 0.0, 0.0, 1.0), "(0, 0, 1)");
+    assert_entry(kana_density_elements(&rho), 2, 0, 0, 1.0, 0.0, 0.0, "is |0⟩");
+    assert_entry(kana_density_elements(&rho), 2, 1, 1, 0.0, 0.0, 0.0, "... alone");
+    ok(kana_tomography_single_qubit(&rho, 1.0, 0.0, 0.0), "(1, 0, 0)");
+    assert_entry(kana_density_elements(&rho), 2, 0, 1, 0.5, 0.0, 0.0, "is |+⟩");
+    assert_same(kana_density_purity(&rho), 1.0, "... and pure");
+    ok(kana_tomography_single_qubit(&rho, 0.0, 1.0, 0.0), "(0, 1, 0)");
+    assert_entry(kana_density_elements(&rho), 2, 0, 1, 0.0, -0.5, 0.0, "is |+i⟩");
+    ok(kana_tomography_single_qubit(&rho, 0.0, 0.0, 0.0), "(0, 0, 0)");
+    assert_same(kana_density_purity(&rho), 0.5, "says nothing");
+    kana_density_drop(&rho);
+    var x, y, z = kana_estimate_pauli_expectations(100, 0, 50, 50, 50, 50);
+    assert(x == 0.0 && y == 0.0 && z == 1.0, "always 0 in the Z basis, and nothing in the others");
+    var most = 0x7FFFFFFFFFFFFFFF;
+    var u, v, w = kana_estimate_pauli_expectations(most, 0, 0, most, 1, 1);
+    assert(u == -1.0 && v == 0.0 && w == 1.0, "the largest counts");
+    var p, q, r = kana_estimate_pauli_expectations(0, 0, 3, 1, 0, 0);
+    assert(p == 0.5 && q == 0.0 && r == 0.0, "no count gives 0");
+    return 0;
+}
+
+# The fidelity (1 + r·s)/2 + 2√(det ρ det σ) of two qubits with the Bloch vectors r and s.
+fn qubit_fidelity(r: *f64, s: *f64): f64 {
+    var dot: f64 = r[0] * s[0] + r[1] * s[1] + r[2] * s[2];
+    var a: f64 = (1.0 - (r[0] * r[0] + r[1] * r[1] + r[2] * r[2])) / 4.0;
+    var b: f64 = (1.0 - (s[0] * s[0] + s[1] * s[1] + s[2] * s[2])) / 4.0;
+    var root: f64 = f64_sqrt(a * b);
+    return (1.0 + dot) / 2.0 + 2.0 * root;
+}
+
+# Fidelity and trace distance where their values are known.
+# rust src/entanglement.rs: test_state_fidelity_identical, test_state_fidelity_orthogonal, test_trace_distance_identical
+# rust src/entanglement.rs: test_trace_distance_orthogonal, test_fidelity_mixed_states_is_exact
+# rust src/entanglement.rs: test_fidelity_symmetric_and_bounded
+fn distances() {
+    test_group("fidelity and distance");
+    var a: KanaDensityMatrix;
+    var b: KanaDensityMatrix;
+    var d: f64 = F64_NAN;
+    kana_density_init(&a);
+    kana_density_init(&b);
+    basis(&a, 2, 0);
+    basis(&b, 2, 1);
+    assert_same(fidelity(&a, &a), 1.0, "a state and itself");
+    assert_same(fidelity(&a, &b), 0.0, "|0⟩ and |1⟩");
+    ok(kana_trace_distance(&d, &a, &a), "a state and itself");
+    assert_same(d, 0.0, "are not apart");
+    ok(kana_trace_distance(&d, &a, &b), "|0⟩ and |1⟩");
+    assert_same(d, 1.0, "are as far apart as can be");
+    ok(kana_tomography_single_qubit(&a, 0.0, 0.0, 0.4), "diag(0.7, 0.3)");
+    ok(kana_tomography_single_qubit(&b, 0.0, 0.0, -0.4), "diag(0.3, 0.7)");
+    assert_near(fidelity(&a, &b), 0.84, CLOSE, "(2 √0.21)²");
+    var v: f64[24];
+    memset(&v, 0, 192);
+    v[0] = 0.3; v[1] = 0.2; v[2] = 0.5; v[3] = -0.1; v[4] = 0.6; v[5] = 0.2;
+    v[8] = 0.9; v[9] = 0.9;
+    v[12] = 0.5; v[13] = -0.5; v[14] = 0.1; v[15] = 0.5; v[16] = -0.5; v[17] = 0.1;
+    v[18] = 0.1; v[19] = 0.1; v[20] = 0.1; v[22] = -0.7; v[23] = 0.3;
+    var k = 0;
+    while (k < 24) {
+        ok(kana_tomography_single_qubit(&a, v[k], v[k + 1], v[k + 2]), "a qubit");
+        ok(kana_tomography_single_qubit(&b, v[k + 3], v[k + 4], v[k + 5]), "... and another");
+        assert_near(fidelity(&a, &b), qubit_fidelity(&v + 8 * k, &v + 8 * k + 24), CLOSE, "the formula for qubits");
+        assert_near(fidelity(&b, &a), fidelity(&a, &b), CLOSE, "either way round");
+        k = k + 6;
+    }
+    # A state that is only nearly pure. Tr ρσ, right for a pure one, is 7e-6 short here.
+    ok(kana_tomography_single_qubit(&a, 0.0, 0.0, 0.9999999999), "diag(1 - 5e-11, 5e-11)");
+    ok(kana_tomography_single_qubit(&b, 0.0, 0.0, 0.0), "I/2");
+    var few: *f64 = kana_density_elements(&a);               # ε as the matrix has it: 1 - 0.9999999999 is not 1e-10
+    var root: f64 = f64_sqrt(few[6] * few[0]);
+    assert_near(fidelity(&a, &b), 0.5 + root, CLOSE, "1/2 + √(ε(1 - ε))");
+    # A pure one whose matrix has rounding in it, and one whose norm is a little off.
+    var p: f64[4];
+    p[0] = 0.6;
+    p[1] = 0.0;
+    p[2] = 0.48;
+    p[3] = 0.64;
+    ok(kana_density_from_pure_state(&a, &p, 2), "0.6|0⟩ + (0.48 + 0.64i)|1⟩");
+    assert_near(fidelity(&a, &b), 0.5, 0.000000000000001, "and I/2: 1/2");
+    ok(kana_tomography_single_qubit(&b, 0.0, 0.0, 1.0), "and |0⟩");
+    assert_near(fidelity(&a, &b), 0.36, 0.000000000000001, "0.36");
+    # Products of two qubits multiply.
+    ok(kana_tomography_single_qubit(&a, 0.2, -0.3, 0.4), "a qubit");
+    ok(kana_tomography_single_qubit(&b, 0.5, 0.1, -0.2), "... and another");
+    var f: f64 = fidelity(&a, &b);
+    var ab: KanaDensityMatrix;
+    var ba: KanaDensityMatrix;
+    kana_density_init(&ab);
+    kana_density_init(&ba);
+    kron(&ab, &a, &b);
+    kron(&ba, &b, &a);
+    assert_near(fidelity(&ab, &ba), f * f, 2.0 * CLOSE, "ρ ⊗ σ and σ ⊗ ρ: the square");
+    assert_near(fidelity(&ab, &ab), 1.0, CLOSE, "ρ ⊗ σ and itself");
+    refused(kana_state_fidelity(&d, &a, &ab), KANA_ERR_DIMENSION_MISMATCH, "one qubit and two");
+    refused(kana_trace_distance(&d, &a, &ab), KANA_ERR_DIMENSION_MISMATCH, "... by distance too");
+    kana_density_drop(&a);
+    kana_density_drop(&b);
+    kana_density_drop(&ab);
+    kana_density_drop(&ba);
+    return 0;
+}
+
+# Makes `out` the state a ⊗ b.
+fn kron(out: *KanaDensityMatrix, a: *KanaDensityMatrix, b: *KanaDensityMatrix): i64 {
+    var x: KanaOperator;
+    var y: KanaOperator;
+    kana_operator_init(&x);
+    kana_operator_init(&y);
+    ok(kana_operator_new(&x, a.dim, a.elements.ptr, a.elements.len), "a");
+    ok(kana_operator_new(&y, b.dim, b.elements.ptr, b.elements.len), "b");
+    ok(kana_operator_tensor_product(&x, &x, &y), "a ⊗ b");
+    ok(kana_density_new(out, x.dim, x.elements.ptr, x.elements.len), "... as a state");
+    kana_operator_drop(&x);
+    return kana_operator_drop(&y);
+}
+
+# The measures of entanglement, on Bell states, products, and the Werner states between them.
+# rust src/entanglement.rs: test_negativity_bell_state, test_negativity_product_state, test_log_negativity_bell
+# rust src/entanglement.rs: test_mutual_information_bell, test_mutual_information_product
+# rust src/entanglement.rs: test_partial_transpose_product, test_partial_transpose_bell_has_negative_eigenvalue
+# rust src/entanglement.rs: test_mutual_information_bell_and_asymmetric_split
+fn measures() {
+    test_group("measures of entanglement");
+    var rho: KanaDensityMatrix;
+    var pt: KanaDensityMatrix;
+    var b: KanaBuf;
+    var x: f64 = F64_NAN;
+    kana_density_init(&rho);
+    kana_density_init(&pt);
+    kana_buf_init(&b);
+    bell(&rho, KANA_BELL_PHI_PLUS);
+    ok(kana_negativity(&x, &rho, 2, 2), "a Bell state's negativity");
+    assert_near(x, 0.5, CLOSE, "is 1/2");
+    ok(kana_log_negativity(&x, &rho, 2, 2), "its logarithm");
+    assert_near(x, 1.0, CLOSE, "is 1");
+    ok(kana_mutual_information(&x, &rho, 2, 2), "its mutual information");
+    assert_near(x, 2.0, 0.00000000000002, "is two bits");
+    ok(kana_partial_transpose_a(&pt, &rho, 2, 2), "its partial transpose");
+    ok(kana_density_hermitian_eigenvalues(&b, &pt), "has the eigenvalues");
+    var l: *f64 = _kana_f64s(b.ptr);
+    assert_near(l[0], 0.5, CLOSE, "1/2 three times");
+    assert_near(l[2], 0.5, CLOSE, "...");
+    assert_near(l[3], -0.5, CLOSE, "and -1/2");
+    basis(&rho, 4, 0);
+    ok(kana_negativity(&x, &rho, 2, 2), "|00⟩");
+    assert_same(x, 0.0, "has none");
+    ok(kana_mutual_information(&x, &rho, 2, 2), "its mutual information");
+    assert_same(x, 0.0, "is 0");
+    ok(kana_partial_transpose_a(&pt, &rho, 2, 2), "its partial transpose");
+    ok(kana_density_validate(&pt), "is a state's");
+    # Werner's states p|Ψ−⟩⟨Ψ−| + (1 − p) I/4 have the negativity (3p − 1)/4 above p = 1/3, and 0 below.
+    var k = 0;
+    while (k <= 10) {
+        var p: f64 = f64_from(k) / 10.0;
+        bell(&rho, KANA_BELL_PSI_MINUS);
+        var m: *f64 = kana_density_elements(&rho);
+        var i = 0;
+        while (i < 16) {
+            m[2 * i] = p * m[2 * i];
+            if (i % 5 == 0) { m[2 * i] = m[2 * i] + (1.0 - p) / 4.0; }
+            i = i + 1;
+        }
+        ok(kana_negativity(&x, &rho, 2, 2), "a Werner state's negativity");
+        assert_near(x, _kana_max((3.0 * p - 1.0) / 4.0, 0.0), CLOSE, "(3p - 1)/4");
+        k = k + 1;
+    }
+    # |0⟩ with a Bell pair: the first qubit has nothing in common with the other two.
+    var a: *f64 = floats(16);
+    a[0] = R;
+    a[6] = R;
+    ok(kana_density_from_pure_state(&rho, a, 8), "|0⟩ ⊗ |Φ+⟩");
+    ok(kana_mutual_information(&x, &rho, 2, 4), "2 × 4");
+    assert_near(x, 0.0, 0.00000000000003, "is 0");
+    ok(kana_mutual_information(&x, &rho, 4, 2), "4 × 2");
+    assert_near(x, 2.0, 0.00000000000003, "is two bits");
+    refused(kana_mutual_information(&x, &rho, 2, 2), KANA_ERR_INCOMPATIBLE_SUBSYSTEMS, "2 × 2 is not 8");
+    refused(kana_negativity(&x, &rho, 3, 3), KANA_ERR_INCOMPATIBLE_SUBSYSTEMS, "nor is 3 × 3");
+    kana_buf_drop(&b);
+    kana_density_drop(&rho);
+    kana_density_drop(&pt);
+    return 0;
+}
+
+# The channels' limits and their effect in between, by their formulas.
+# rust src/entanglement.rs: test_depolarizing_no_noise, test_depolarizing_full_noise, test_amplitude_damping_no_decay
+# rust src/entanglement.rs: test_amplitude_damping_full_decay, test_phase_damping, test_noise_channel_preserves_trace
+# rust src/entanglement.rs: test_noise_channel_compose, test_noise_dimension_mismatch
+fn noise() {
+    test_group("noise channels");
+    var ch: KanaNoiseChannel;
+    var two: KanaNoiseChannel;
+    var rho: KanaDensityMatrix;
+    var out: KanaDensityMatrix;
+    var tr: KanaComplex;
+    kana_channel_init(&ch);
+    kana_channel_init(&two);
+    kana_density_init(&rho);
+    kana_density_init(&out);
+    ok(kana_tomography_single_qubit(&rho, 0.3, -0.4, 0.5), "a qubit");
+    var k = 0;
+    while (k <= 4) {
+        var p: f64 = f64_from(k) / 4.0;
+        ok(kana_channel_depolarizing(&ch, p), "depolarizing");
+        ok(kana_channel_apply(&out, &ch, &rho), "applied");
+        assert_entry(kana_density_elements(&out), 2, 0, 1, 0.15 * (1.0 - p), 0.2 * (1.0 - p), CLOSE,
+          "shrinks the vector");
+        assert_entry(kana_density_elements(&out), 2, 0, 0, 0.5 + 0.25 * (1.0 - p), 0.0, CLOSE, "... along z too");
+        kana_density_trace(&tr, &out);
+        assert_near(tr.re, 1.0, CLOSE, "and keeps the trace");
+        assert_near(kana_channel_process_fidelity(&ch), 1.0 - 0.75 * p, CLOSE, "1 - 3p/4");
+        assert_near(kana_channel_average_gate_fidelity(&ch), 1.0 - 0.5 * p, CLOSE, "1 - p/2 on average");
+        ok(kana_channel_amplitude_damping(&ch, p), "amplitude damping");
+        ok(kana_channel_apply(&out, &ch, &rho), "applied");
+        var root: f64 = f64_sqrt(1.0 - p);
+        assert_entry(kana_density_elements(&out), 2, 1, 1, 0.25 * (1.0 - p), 0.0, CLOSE, "|1⟩ decays");
+        assert_entry(kana_density_elements(&out), 2, 0, 1, 0.15 * root, 0.2 * root, CLOSE, "the rest by the root");
+        assert_near(kana_channel_process_fidelity(&ch), (1.0 + root) * (1.0 + root) / 4.0, CLOSE, "(1 + √(1-γ))²/4");
+        ok(kana_channel_phase_damping(&ch, p), "phase damping");
+        ok(kana_channel_apply(&out, &ch, &rho), "applied");
+        assert_entry(kana_density_elements(&out), 2, 1, 1, 0.25, 0.0, CLOSE, "|1⟩ stays");
+        assert_entry(kana_density_elements(&out), 2, 0, 1, 0.15 * root, 0.2 * root, CLOSE, "the rest decays");
+        k = k + 1;
+    }
+    # One after the other is the two composed, first things first.
+    ok(kana_channel_depolarizing(&ch, 0.1), "depolarizing");
+    ok(kana_channel_amplitude_damping(&two, 0.3), "then damping");
+    ok(kana_channel_apply(&out, &ch, &rho), "one");
+    ok(kana_channel_apply(&out, &two, &out), "... after the other, in place");
+    ok(kana_channel_compose(&two, &ch, &two), "both at once");
+    assert_eq(kana_channel_count(&two), 8, "eight operators");
+    ok(kana_channel_apply(&rho, &two, &rho), "applied");
+    assert_near_all(kana_density_elements(&rho), kana_density_elements(&out), 8, CLOSE, "are the same");
+    bell(&rho, KANA_BELL_PHI_PLUS);
+    refused(kana_channel_apply(&out, &ch, &rho), KANA_ERR_DIMENSION_MISMATCH, "a qubit's channel on two");
+    var err: KanaError;
+    kana_error_init(&err);
+    refused(kana_channel_depolarizing(&ch, 1.5, &err), KANA_ERR_INVALID_PARAMETER, "1.5 is no probability");
+    assert_streq(text_of(&err), "invalid parameter: depolarizing probability 1.5 not in [0, 1]", "... says so");
+    refused(kana_channel_phase_damping(&ch, F64_NAN, &err), KANA_ERR_INVALID_PARAMETER, "nor is a NaN");
+    assert_streq(text_of(&err), "invalid parameter: damping probability NaN not in [0, 1]", "... says so");
+    refused(kana_channel_amplitude_damping(&ch, -0.1), KANA_ERR_INVALID_PARAMETER, "nor is -0.1");
+    kana_error_drop(&err);
+    kana_channel_drop(&ch);
+    kana_channel_drop(&two);
+    kana_density_drop(&rho);
+    kana_density_drop(&out);
+    return 0;
+}
+
+# Choi matrices, and which sets of operators are a channel.
+# rust src/entanglement.rs: test_choi_identity_channel, test_process_fidelity_identity
+# rust src/entanglement.rs: test_process_fidelity_depolarizing
+# rust src/entanglement.rs: test_average_gate_fidelity_identity, test_noise_channel_validation
+# rust src/entanglement.rs: test_process_fidelity_closed_forms
+fn processes() {
+    test_group("channels as processes");
+    var ch: KanaNoiseChannel;
+    var choi: KanaDensityMatrix;
+    var err: KanaError;
+    kana_channel_init(&ch);
+    kana_density_init(&choi);
+    kana_error_init(&err);
+    var m: *f64 = floats(16);
+    m[0] = 1.0;
+    m[6] = 1.0;
+    ok(kana_channel_new(&ch, 2, m, 1), "the channel that does nothing");
+    assert_same(kana_channel_process_fidelity(&ch), 1.0, "of fidelity 1");
+    assert_same(kana_channel_average_gate_fidelity(&ch), 1.0, "... on average too");
+    ok(kana_channel_choi_matrix(&choi, &ch), "its Choi matrix");
+    var c: *f64 = kana_density_elements(&choi);
+    assert_eq(kana_density_dim(&choi), 4, "is 4 × 4");
+    assert_entry(c, 4, 0, 0, 1.0, 0.0, 0.0, "2 |Φ+⟩⟨Φ+|");
+    assert_entry(c, 4, 0, 3, 1.0, 0.0, 0.0, "...");
+    assert_entry(c, 4, 3, 3, 1.0, 0.0, 0.0, "...");
+    assert_entry(c, 4, 1, 1, 0.0, 0.0, 0.0, "and nothing else");
+    # Half of it is a state, and its overlap with |Φ+⟩ is the process fidelity.
+    ok(kana_channel_amplitude_damping(&ch, 0.3), "amplitude damping");
+    ok(kana_channel_choi_matrix(&choi, &ch), "its Choi matrix");
+    c = kana_density_elements(&choi);
+    var f: f64 = (c[0] + c[6] + c[24] + c[30]) / 4.0;
+    assert_near(f, kana_channel_process_fidelity(&ch), CLOSE, "has the process fidelity");
+    var k = 0;
+    while (k < 32) { c[k] = c[k] / 2.0; k = k + 1; }
+    ok(kana_density_validate(&choi), "and halved is a state");
+    m[0] = F64_NAN;
+    refused(kana_channel_new(&ch, 2, m, 1), KANA_ERR_INVALID_PARAMETER, "a NaN");
+    m[0] = 0.5;
+    refused(kana_channel_new(&ch, 2, m, 1, &err), KANA_ERR_INVALID_PARAMETER, "what loses some of the state");
+    assert_streq(text_of(&err), "invalid parameter: Kraus operators not trace-preserving: Σ E†E[0,0] = "
+      + "(0.250000, 0.000000), expected (1, 0)", "... says how much is left");
+    refused(kana_channel_new(&ch, 2, m, 0), KANA_ERR_INVALID_PARAMETER, "no operator");
+    refused(kana_channel_new(&ch, 0, m, 1), KANA_ERR_INVALID_PARAMETER, "no dimension");
+    refused(kana_channel_new(&ch, 2, m, -1), KANA_ERR_INVALID_PARAMETER, "fewer operators than none");
+    kana_error_drop(&err);
+    kana_channel_drop(&ch);
+    kana_density_drop(&choi);
+    return 0;
+}
+
+# A refused allocation leaves the output as it was.
+fn starved() {
+    test_group("no memory");
+    var rho: KanaDensityMatrix;
+    var out: KanaDensityMatrix;
+    var ch: KanaNoiseChannel;
+    var none: KanaNoiseChannel;
+    var b: KanaBuf;
+    kana_density_init(&rho);
+    kana_channel_init(&ch);
+    kana_density_init(&out, fail_after_n_allocs(0));
+    kana_channel_init(&none, fail_after_n_allocs(0));
+    kana_buf_init(&b, fail_after_n_allocs(1));
+    bell(&rho, KANA_BELL_PHI_PLUS);
+    ok(kana_channel_depolarizing(&ch, 0.5), "a channel");
+    var a: f64[8];
+    kana_bell_phi_plus(&a);
+    refused(kana_density_from_pure_state(&out, &a, 4), KANA_ERR_OUT_OF_MEMORY, "a density matrix");
+    refused(kana_density_partial_trace_b(&out, &rho, 2, 2), KANA_ERR_OUT_OF_MEMORY, "a partial trace");
+    refused(kana_partial_transpose_a(&out, &rho, 2, 2), KANA_ERR_OUT_OF_MEMORY, "a partial transpose");
+    refused(kana_channel_choi_matrix(&out, &ch), KANA_ERR_OUT_OF_MEMORY, "a Choi matrix");
+    refused(kana_channel_compose(&none, &ch, &ch), KANA_ERR_OUT_OF_MEMORY, "a composed channel");
+    refused(kana_channel_phase_damping(&none, 0.5), KANA_ERR_OUT_OF_MEMORY, "a damping one");
+    refused(kana_schmidt_decomposition(&b, &a, 4, 2, 2), KANA_ERR_OUT_OF_MEMORY, "Schmidt coefficients");
+    ok(kana_tomography_single_qubit(&rho, 0.0, 0.0, 0.0), "a qubit");
+    refused(kana_channel_apply(&out, &ch, &rho), KANA_ERR_OUT_OF_MEMORY, "a channel's result");
+    assert_eq(out.dim + none.dim + b.len, 0, "and nothing was made");
+    kana_density_drop(&rho);
+    kana_channel_drop(&ch);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    matrices();
+    validated();
+    concurrence();
+    schmidt();
+    tomography();
+    distances();
+    measures();
+    noise();
+    processes();
+    starved();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

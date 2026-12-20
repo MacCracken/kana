@@ -1,0 +1,68 @@
+# noise.cyr — what noise does to a qubit: depolarizing, decay and dephasing, alone and one after the other.
+
+include "dist/kana.cyr"
+include "docs/examples/print.cyr"
+
+# Runs the example.
+fn main(): i64 {
+    alloc_init();
+    var err: KanaError;
+    var plus: KanaDensityMatrix;
+    var one: KanaDensityMatrix;
+    var out: KanaDensityMatrix;
+    var ch: KanaNoiseChannel;
+    var then: KanaNoiseChannel;
+    kana_error_init(&err);
+    kana_density_init(&plus);
+    kana_density_init(&one);
+    kana_density_init(&out);
+    kana_channel_init(&ch);
+    kana_channel_init(&then);
+    check(kana_tomography_single_qubit(&plus, 1.0, 0.0, 0.0, &err), &err);
+    check(kana_tomography_single_qubit(&one, 0.0, 0.0, -1.0, &err), &err);
+    var levels: f64[4];
+    levels[0] = 0.1;
+    levels[1] = 0.3;
+    levels[2] = 0.5;
+    levels[3] = 1.0;
+    var k = 0;
+    while (k < 4) {
+        var entropy: f64 = 0.0;
+        check(kana_channel_depolarizing(&ch, levels[k], &err), &err);
+        check(kana_channel_apply(&out, &ch, &plus, &err), &err);
+        check(kana_density_von_neumann_entropy(&entropy, &out, &err), &err);
+        say("depolarized by ");
+        say_fixed(levels[k], 1);
+        say(": purity ");
+        say_fixed(kana_density_purity(&out), 4);
+        say_line(", entropy ", entropy);
+        var z: KanaComplex;
+        check(kana_channel_amplitude_damping(&ch, levels[k], &err), &err);
+        check(kana_channel_apply(&out, &ch, &one, &err), &err);
+        kana_density_element(&z, &out, 0, 0);
+        say("  decayed: P(0) ");
+        say_fixed(z.re, 4);
+        check(kana_channel_phase_damping(&ch, levels[k], &err), &err);
+        check(kana_channel_apply(&out, &ch, &plus, &err), &err);
+        kana_density_element(&z, &out, 0, 1);
+        say_line("; dephased: coherence ", z.re);
+        k = k + 1;
+    }
+    check(kana_channel_depolarizing(&ch, 0.1, &err), &err);
+    say_line("process fidelity: ", kana_channel_process_fidelity(&ch));
+    say_line("average gate fidelity: ", kana_channel_average_gate_fidelity(&ch));
+    check(kana_channel_amplitude_damping(&then, 0.1, &err), &err);
+    check(kana_channel_compose(&ch, &ch, &then, &err), &err);
+    check(kana_channel_apply(&out, &ch, &plus, &err), &err);
+    say_line("both, one after the other: purity ", kana_density_purity(&out));
+    kana_channel_drop(&ch);
+    kana_channel_drop(&then);
+    kana_density_drop(&plus);
+    kana_density_drop(&one);
+    kana_density_drop(&out);
+    kana_error_drop(&err);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

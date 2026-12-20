@@ -1,0 +1,510 @@
+# state.tcyr — 1.1.1's tests of state.rs: states, products, measurement and the Bloch sphere.
+
+include "tests/library.cyr"
+
+const R = 0.7071067811865476;        # 1/√2
+const PI = 3.141592653589793;
+
+# The fixed states.
+# rust src/state.rs: test_zero_state, test_one_state, test_plus_state, test_minus_state, test_norm
+# rust src/state.rs: test_multi_qubit_zero
+# rust src/state.rs: test_try_zero_valid, test_try_zero_invalid, test_memory_bytes, test_memory_bytes_saturates
+fn fixed() {
+    test_group("the fixed states");
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(kana_state_zero(&s, 1), "|0⟩");
+    assert(kana_state_num_qubits(&s) == 1 && kana_state_dimension(&s) == 2, "one qubit, two amplitudes");
+    assert_amplitude(&s, 0, 1.0, 0.0, 0.0, "1 at 0");
+    assert_amplitude(&s, 1, 0.0, 0.0, 0.0, "0 at 1");
+    var z: KanaComplex;
+    assert(kana_state_amplitude(&z, &s, 2) == 0 && kana_state_amplitude(&z, &s, -1) == 0, "and no more");
+    var there, p = kana_state_probability(&s, 2);
+    assert_eq(there, 0, "nor a probability");
+    ok(kana_state_one(&s), "|1⟩");
+    assert_chance(&s, 0, 0.0, 0.0, "never 0");
+    assert_chance(&s, 1, 1.0, 0.0, "always 1");
+    ok(kana_state_plus(&s), "|+⟩");
+    assert_chance(&s, 0, 0.5, 0.0000000000000002, "half 0");
+    assert_chance(&s, 1, 0.5, 0.0000000000000002, "half 1");
+    ok(kana_state_minus(&s), "|−⟩");
+    assert_amplitude(&s, 1, -R, 0.0, 0.0, "the sign of 1");
+    ok(kana_state_zero(&s, 3), "|000⟩");
+    assert_eq(kana_state_dimension(&s), 8, "eight amplitudes");
+    assert_chance(&s, 0, 1.0, 0.0, "all at 0");
+    var i = 1;
+    while (i < 8) { assert_chance(&s, i, 0.0, 0.0, "none elsewhere"); i = i + 1; }
+    assert_same(kana_state_norm(&s), 1.0, "of norm 1");
+    ok(kana_state_zero(&s, 4), "|0000⟩");
+    assert_eq(kana_state_dimension(&s), 16, "sixteen");
+    var err: KanaError;
+    kana_error_init(&err);
+    refused(kana_state_zero(&s, 0, &err), KANA_ERR_INVALID_PARAMETER, "no qubit");
+    assert_streq(text_of(&err), "invalid parameter: num_qubits must be 1..=28, got 0", "... says so");
+    refused(kana_state_zero(&s, 29), KANA_ERR_INVALID_PARAMETER, "too many");
+    refused(kana_state_zero(&s, -1), KANA_ERR_INVALID_PARAMETER, "fewer than none");
+    assert_eq(kana_state_dimension(&s), 16, "... and the state is as it was");
+    kana_error_drop(&err);
+    kana_state_drop(&s);
+    assert_eq(kana_state_memory_bytes(1), 32, "32 bytes for one");
+    assert_eq(kana_state_memory_bytes(10), 16384, "16 KiB for ten");
+    assert_eq(kana_state_memory_bytes(28), 4294967296, "4 GiB for 28");
+    assert_eq(kana_state_memory_bytes(58), 16 << 58, "for 58");
+    assert_eq(kana_state_memory_bytes(59), 0x7FFFFFFFFFFFFFFF, "past an i64: the largest");
+    assert_eq(kana_state_memory_bytes(0x7FFFFFFFFFFFFFFF), 0x7FFFFFFFFFFFFFFF, "... whatever the number");
+    return 0;
+}
+
+# What kana_state_new takes and refuses.
+# rust src/state.rs: test_new_validates_normalization, test_new_validates_power_of_two, test_new_valid
+# rust src/state.rs: test_new_rejects_non_finite
+fn checked() {
+    test_group("what is a state");
+    var s: KanaStateVector;
+    var err: KanaError;
+    kana_state_init(&s);
+    kana_error_init(&err);
+    var a: *f64 = floats(8);
+    a[0] = 1.0;
+    a[2] = 1.0;
+    refused(kana_state_new(&s, a, 2, &err), KANA_ERR_NOT_NORMALIZED, "a norm of √2");
+    assert_streq(text_of(&err), "state vector not normalized: norm = 1.4142135623730951 (expected 1.0)", "... named");
+    a[2] = 0.0;
+    refused(kana_state_new(&s, a, 3, &err), KANA_ERR_INVALID_PARAMETER, "three amplitudes");
+    assert_streq(text_of(&err), "invalid parameter: dimension 3 is not a power of 2", "... says so");
+    refused(kana_state_new(&s, a, 0), KANA_ERR_INVALID_PARAMETER, "none");
+    refused(kana_state_new(&s, a, -4), KANA_ERR_INVALID_PARAMETER, "fewer than none");
+    ok(kana_state_new(&s, a, 1), "one amplitude: no qubit");
+    assert_eq(kana_state_num_qubits(&s), 0, "... but a state");
+    a[0] = R;
+    a[2] = R;
+    ok(kana_state_new(&s, a, 2), "two of 1/√2");
+    a[0] = F64_NAN;
+    a[2] = 0.0;
+    refused(kana_state_new(&s, a, 2, &err), KANA_ERR_INVALID_PARAMETER, "a NaN");
+    assert_streq(text_of(&err), "invalid parameter: amplitude 0 is not finite: (NaN, 0.0)", "... is named");
+    a[0] = 1.0;
+    a[3] = F64_INFINITY;
+    refused(kana_state_new(&s, a, 2, &err), KANA_ERR_INVALID_PARAMETER, "an infinity");
+    assert_streq(text_of(&err), "invalid parameter: amplitude 1 is not finite: (0.0, inf)", "... is named");
+    a[0] = ganita_f64_pow_cr(10.0, 200.0);
+    a[3] = 0.0;
+    refused(kana_state_new(&s, a, 2, &err), KANA_ERR_NOT_NORMALIZED, "a norm past the f64s");
+    assert_chance(&s, 1, 0.5, 0.0000000000000002, "and the state is as it was");
+    kana_error_drop(&err);
+    kana_state_drop(&s);
+    return 0;
+}
+
+# Inner and tensor products.
+# rust src/state.rs: test_inner_product_orthogonal, test_inner_product_self, test_tensor_product
+# rust src/state.rs: test_dimension_mismatch_inner, test_tensor_product_respects_max_qubits
+fn products() {
+    test_group("products");
+    var zero: KanaStateVector;
+    var one: KanaStateVector;
+    var s: KanaStateVector;
+    var z: KanaComplex;
+    kana_state_init(&zero);
+    kana_state_init(&one);
+    kana_state_init(&s);
+    ok(kana_state_zero(&zero, 1), "|0⟩");
+    ok(kana_state_one(&one), "|1⟩");
+    ok(kana_state_inner_product(&z, &zero, &one), "⟨0|1⟩");
+    assert(z.re == 0.0 && z.im == 0.0, "... is 0");
+    var a: *f64 = floats(4);
+    a[0] = 0.6;
+    a[3] = 0.8;
+    ok(kana_state_new(&s, a, 2), "0.6|0⟩ + 0.8i|1⟩");
+    ok(kana_state_inner_product(&z, &s, &one), "its product with |1⟩");
+    assert(z.re == 0.0 && z.im == -0.8, "... has the conjugate, -0.8i");
+    ok(kana_state_inner_product(&z, &s, &s), "with itself");
+    assert_near(z.re, 1.0, 0.0000000000000002, "... 1");
+    ok(kana_state_tensor_product(&s, &zero, &one), "|0⟩ ⊗ |1⟩");
+    assert_eq(kana_state_num_qubits(&s), 2, "two qubits");
+    assert_chance(&s, 1, 1.0, 0.0, "|01⟩ is number 1");
+    refused(kana_state_inner_product(&z, &zero, &s), KANA_ERR_DIMENSION_MISMATCH, "of one qubit with two");
+    ok(kana_state_plus(&one), "|+⟩");
+    ok(kana_state_tensor_product(&one, &one, &s), "|+⟩ ⊗ |01⟩, in place");
+    assert_chance(&one, 1, 0.5, 0.0000000000000002, "|001⟩");
+    assert_chance(&one, 5, 0.5, 0.0000000000000002, "|101⟩");
+    ok(kana_state_zero(&zero, 15), "15 qubits");
+    ok(kana_state_zero(&s, 14), "14 qubits");
+    var err: KanaError;
+    kana_error_init(&err);
+    refused(kana_state_tensor_product(&one, &zero, &s, &err), KANA_ERR_INVALID_PARAMETER, "29 qubits");
+    assert_streq(text_of(&err), "invalid parameter: tensor product has 29 qubits (maximum 28)", "... says so");
+    kana_error_drop(&err);
+    kana_state_drop(&zero);
+    kana_state_drop(&one);
+    kana_state_drop(&s);
+    return 0;
+}
+
+# Probabilities, the largest of them, and how many there are.
+# rust src/state.rs: test_most_probable, test_most_probable_superposition, test_support_size
+fn chances() {
+    test_group("probabilities");
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(kana_state_zero(&s, 2), "|00⟩");
+    var best, most = kana_state_most_probable(&s);
+    assert(best == 0 && most == 1.0, "is always 0");
+    ok(kana_state_plus(&s), "|+⟩");
+    var last, half = kana_state_most_probable(&s);
+    assert_eq(last, 1, "the last of equal ones");
+    assert_near(half, 0.5, 0.0000000000000002, "... a half");
+    assert_eq(kana_state_support_size(&s), 2, "two states");
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(kana_state_probabilities(&b, &s), "both probabilities");
+    var p: *f64 = _kana_f64s(b.ptr);
+    assert(b.len == 2 && p[0] == p[1], "... the same");
+    kana_buf_drop(&b);
+    ok(kana_state_zero(&s, 3), "|000⟩");
+    assert_eq(kana_state_support_size(&s), 1, "one state");
+    # A drifted state is brought back to norm 1.
+    var a: *f64 = kana_state_amplitudes(&s);
+    a[0] = 1.00000001;
+    kana_state_renormalize(&s);
+    assert_near(kana_state_norm(&s), 1.0, 0.0000000000000003, "renormalized");
+    a[0] = 0.0;
+    kana_state_renormalize(&s);
+    assert_same(kana_state_norm(&s), 0.0, "but nothing can be made of 0");
+    kana_state_drop(&s);
+    return 0;
+}
+
+# Measuring every qubit.
+# rust src/state.rs: test_measure_deterministic_zero, test_measure_deterministic_one, test_measure_superposition
+# rust src/state.rs: test_measure_invalid_r, test_measure_never_selects_zero_probability_outcome
+fn measured() {
+    test_group("measurement");
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var found: i64[1];
+    var err: KanaError;
+    kana_state_init(&s);
+    kana_state_init(&t);
+    kana_error_init(&err);
+    ok(kana_state_zero(&s, 1), "|0⟩");
+    ok(kana_state_measure(&found, &t, &s, 0.5), "measured");
+    assert_eq(found[0], 0, "... is 0");
+    ok(kana_state_one(&s), "|1⟩");
+    ok(kana_state_measure(&found, &t, &s, 0.5), "measured");
+    assert_eq(found[0], 1, "... is 1");
+    assert_chance(&t, 1, 1.0, 0.0, "and stays so");
+    ok(kana_state_plus(&s), "|+⟩");
+    ok(kana_state_measure(&found, &t, &s, 0.3), "below a half");
+    assert_eq(found[0], 0, "0");
+    ok(kana_state_measure(&found, &t, &s, 0.7), "above");
+    assert_eq(found[0], 1, "1");
+    refused(kana_state_measure(&found, &t, &s, 1.0, &err), KANA_ERR_INVALID_PARAMETER, "1 is no random number");
+    assert_streq(text_of(&err), "invalid parameter: random value 1 not in [0, 1)", "... says so");
+    refused(kana_state_measure(&found, &t, &s, -0.1), KANA_ERR_INVALID_PARAMETER, "nor is -0.1");
+    refused(kana_state_measure(&found, &t, &s, F64_NAN), KANA_ERR_INVALID_PARAMETER, "nor a NaN");
+    # A norm just below 1 must not let r near 1 fall past the last outcome there is.
+    var a: *f64 = floats(16);
+    a[0] = 0.99999999999;
+    ok(kana_state_new(&s, a, 2), "a norm of 1 - 1e-11");
+    ok(kana_state_measure(&found, &t, &s, 0.99999999999), "r of 1 - 1e-11");
+    assert_eq(found[0], 0, "... finds the only state");
+    assert_same(kana_state_norm(&t), 1.0, "... of norm 1");
+    a[0] = 0.0;
+    a[4] = 0.99999999995;
+    ok(kana_state_new(&s, a, 8), "|010⟩ and a little less");
+    var rs: f64[3];
+    rs[0] = 0.0;
+    rs[1] = 0.5;
+    rs[2] = 0.9999999999999998;
+    ok(kana_state_measure(&found, &s, &s, rs[2]), "in place, at the last r");
+    assert_eq(found[0], 2, "... is 2");
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(kana_state_new(&s, a, 8), "the same state");
+    ok(kana_state_sample(&b, &s, &rs, 3), "sampled");
+    assert(load64(b.ptr) == 2 && load64(b.ptr + 8) == 2 && load64(b.ptr + 16) == 2, "... is always 2");
+    kana_buf_drop(&b);
+    kana_error_drop(&err);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    return 0;
+}
+
+# Measuring one qubit.
+# rust src/state.rs: test_measure_qubit_bell, test_measure_qubit_oob, test_measure_qubit_boundary_takes_possible_outcome
+fn one_measured() {
+    test_group("measuring one qubit");
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var found: i64[1];
+    kana_state_init(&s);
+    kana_state_init(&t);
+    var a: *f64 = floats(8);
+    kana_bell_phi_plus(a);
+    ok(kana_state_new(&s, a, 4), "a Bell state");
+    ok(kana_state_measure_qubit(&found, &t, &s, 0, 0.3), "r = 0.3");
+    assert_eq(found[0], 0, "finds 0");
+    assert_chance(&t, 0, 1.0, 0.0000000000000003, "... and leaves |00⟩");
+    ok(kana_state_measure_qubit(&found, &t, &s, 0, 0.7), "r = 0.7");
+    assert_eq(found[0], 1, "finds 1");
+    assert_chance(&t, 3, 1.0, 0.0000000000000003, "... and leaves |11⟩");
+    refused(kana_state_measure_qubit(&found, &t, &s, 5, 0.5), KANA_ERR_INVALID_QUBIT_INDEX, "a qubit it has not");
+    refused(kana_state_measure_qubit(&found, &t, &s, -1, 0.5), KANA_ERR_INVALID_QUBIT_INDEX, "... below 0");
+    refused(kana_state_measure_qubit(&found, &t, &s, 0, 1.5), KANA_ERR_INVALID_PARAMETER, "r = 1.5");
+    memset(a, 0, 64);
+    a[0] = 0.99999999999;
+    ok(kana_state_new(&s, a, 2), "a norm of 1 - 1e-11");
+    ok(kana_state_measure_qubit(&found, &t, &s, 0, 0.9999999999999998), "at the last r");
+    assert_eq(found[0], 0, "finds the only outcome");
+    assert_near(kana_state_norm(&t), 1.0, 0.0000000000000003, "... of norm 1");
+    a[0] = f64_sqrt(1.0 - 0.000000000001);
+    a[2] = 0.000001;
+    ok(kana_state_new(&s, a, 2), "a chance of 1e-12");
+    ok(kana_state_measure_qubit(&found, &t, &s, 0, 0.9999999999999), "r of 1 - 1e-13");
+    assert_eq(found[0], 1, "finds it");
+    assert_chance(&t, 1, 1.0, 0.0000000000000003, "... and leaves it certain");
+    # A state with nothing in it, which only arithmetic on its amplitudes can make.
+    memset(kana_state_amplitudes(&s), 0, 32);
+    var err: KanaError;
+    kana_error_init(&err);
+    refused(kana_state_measure_qubit(&found, &t, &s, 0, 0.5, &err), KANA_ERR_DIVISION_BY_ZERO, "nothing to measure");
+    assert_streq(text_of(&err),
+      "division by zero in quantum calculation: qubit 0 has no measurable outcome (zero state)", "... says so");
+    kana_error_drop(&err);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    return 0;
+}
+
+# Many samples agree, one by one, with measurements.
+# rust src/state.rs: test_sample_deterministic, test_sample_superposition, test_sample_matches_linear_scan
+fn sampled() {
+    test_group("samples");
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var b: KanaBuf;
+    var found: i64[1];
+    kana_state_init(&s);
+    kana_state_init(&t);
+    kana_buf_init(&b);
+    var rs: *f64 = floats(2000);
+    rs[0] = 0.1;
+    rs[1] = 0.3;
+    rs[2] = 0.6;
+    rs[3] = 0.9;
+    ok(kana_state_zero(&s, 1), "|0⟩");
+    ok(kana_state_sample(&b, &s, rs, 4), "four samples");
+    assert_eq(load64(b.ptr) + load64(b.ptr + 8) + load64(b.ptr + 16) + load64(b.ptr + 24), 0, "all 0");
+    ok(kana_state_plus(&s), "|+⟩");
+    ok(kana_state_sample(&b, &s, rs, 4), "four samples");
+    assert(load64(b.ptr) == 0 && load64(b.ptr + 8) == 0 && load64(b.ptr + 16) == 1 && load64(b.ptr + 24) == 1,
+      "0, 0, 1, 1");
+    ok(kana_state_sample(&b, &s, rs, 0), "no sample");
+    assert_eq(b.len, 0, "none");
+    refused(kana_state_sample(&b, &s, rs, -1), KANA_ERR_INVALID_PARAMETER, "fewer than none");
+    random_seed(42);
+    var a: *f64 = floats(128);
+    var k = 0;
+    while (k < 64) {
+        if (k % 7 != 0) {                        # exact zeros, which no sample may find
+            a[2 * k] = random();
+            a[2 * k + 1] = random();
+        }
+        k = k + 1;
+    }
+    var norm: f64 = f64_sqrt(_kana_sum_squares(a, 128));
+    k = 0;
+    while (k < 128) { a[k] = a[k] / norm; k = k + 1; }
+    ok(kana_state_new(&s, a, 64), "64 amplitudes");
+    k = 0;
+    while (k < 2000) { rs[k] = (f64_from(k) + 0.25) / 2000.0; k = k + 1; }
+    ok(kana_state_sample(&b, &s, rs, 2000), "2,000 samples");
+    var bad = 0;
+    k = 0;
+    while (k < 2000) {
+        bad = bad | kana_state_measure(&found, &t, &s, rs[k]);
+        var got = load64(b.ptr + 8 * k);
+        if (got != found[0] || got % 7 == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "each is the measurement with its r, and possible");
+    kana_buf_drop(&b);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    return 0;
+}
+
+# The poles and axes, and a sphere's worth of states under any phase.
+# rust src/state.rs: test_bloch_zero_state, test_bloch_one_state, test_bloch_plus_state, test_bloch_minus_state
+# rust src/state.rs: test_bloch_multi_qubit_rejected, test_bloch_robust_to_normalization_drift
+# rust src/state.rs: test_bloch_phi_range_and_consistency
+fn bloch() {
+    test_group("the Bloch sphere");
+    var s: KanaStateVector;
+    var v: KanaBlochVector;
+    var w: KanaBlochAngles;
+    kana_state_init(&s);
+    ok(kana_state_zero(&s, 1), "|0⟩");
+    ok(kana_state_bloch_angles(&w, &s), "its angles");
+    assert(w.theta == 0.0 && w.phi == 0.0, "the north pole");
+    ok(kana_state_bloch_vector(&v, &s), "its vector");
+    assert(v.x == 0.0 && v.y == 0.0 && v.z == 1.0, "... up");
+    ok(kana_state_one(&s), "|1⟩");
+    ok(kana_state_bloch_angles(&w, &s), "its angles");
+    assert(w.theta == PI && w.phi == 0.0, "the south pole");
+    ok(kana_state_bloch_vector(&v, &s), "its vector");
+    assert(v.x == 0.0 && v.y == 0.0 && v.z == -1.0, "... down");
+    ok(kana_state_plus(&s), "|+⟩");
+    ok(kana_state_bloch_vector(&v, &s), "its vector");
+    assert(v.x == 1.0 && v.y == 0.0 && v.z == 0.0, "... along x");
+    ok(kana_state_minus(&s), "|−⟩");
+    ok(kana_state_bloch_vector(&v, &s), "its vector");
+    assert(v.x == -1.0 && v.y == 0.0 && v.z == 0.0, "... against x");
+    var a: *f64 = floats(4);
+    a[0] = 1.00000000004;
+    ok(kana_state_new(&s, a, 2), "a norm of 1 + 4e-11");
+    ok(kana_state_bloch_angles(&w, &s), "its angles");
+    assert(w.theta == 0.0 && w.phi == 0.0, "still the pole");
+    ok(kana_state_bloch_vector(&v, &s), "its vector");
+    assert(v.x == 0.0 && v.y == 0.0 && v.z == 1.0, "... of length 1");
+    a[0] = R;
+    a[3] = -R;
+    ok(kana_state_new(&s, a, 2), "|−i⟩");
+    ok(kana_state_bloch_angles(&w, &s), "its angles");
+    assert_near(w.theta, PI / 2.0, 0.0000000000000003, "the equator");
+    assert_near(w.phi, 1.5 * PI, 0.000000000000001, "at three quarters of a turn");
+    var k = 0;
+    while (k < 24) {
+        var theta: f64 = 0.13 * f64_from(k);
+        var phi: f64 = 0.25 * f64_from(k);
+        var g: f64 = 0.7 * f64_from(k);
+        var sn, c = _kana_sin_cos(theta / 2.0);
+        var sg, cg = _kana_sin_cos(g);
+        var sp, cp = _kana_sin_cos(g + phi);
+        a[0] = c * cg;
+        a[1] = c * sg;
+        a[2] = sn * cp;
+        a[3] = sn * sp;
+        ok(kana_state_new(&s, a, 2), "cos(θ/2)|0⟩ + e^(iφ) sin(θ/2)|1⟩ under a phase");
+        ok(kana_state_bloch_angles(&w, &s), "its angles");
+        assert_near(w.theta, theta, 0.000000000000002, "... θ");
+        if (k > 0) { assert_near(w.phi, phi, 0.000000000000008, "... and φ"); }
+        ok(kana_state_bloch_vector(&v, &s), "its vector");
+        var st, ct = _kana_sin_cos(theta);
+        var sf, cf = _kana_sin_cos(phi);
+        assert_near(v.x, st * cf, 0.000000000000008, "sin θ cos φ");
+        assert_near(v.y, st * sf, 0.000000000000008, "sin θ sin φ");
+        assert_near(v.z, ct, 0.000000000000002, "cos θ");
+        k = k + 1;
+    }
+    ok(kana_state_zero(&s, 2), "two qubits");
+    var err: KanaError;
+    kana_error_init(&err);
+    refused(kana_state_bloch_angles(&w, &s, &err), KANA_ERR_INVALID_PARAMETER, "have no angles");
+    assert_streq(text_of(&err), "invalid parameter: Bloch sphere only for single-qubit states, got 2 qubits",
+      "... says so");
+    refused(kana_state_bloch_vector(&v, &s), KANA_ERR_INVALID_PARAMETER, "nor a vector");
+    kana_error_drop(&err);
+    kana_state_drop(&s);
+    return 0;
+}
+
+# Measuring in the X and Y bases.
+# rust src/state.rs: test_measure_in_basis_validates, test_measure_in_y_basis
+# rust src/circuit.rs: test_measure_in_x_basis, test_measure_in_x_basis_minus
+fn bases() {
+    test_group("measuring in another basis");
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var h: KanaOperator;
+    var y: KanaOperator;
+    var found: i64[1];
+    kana_state_init(&s);
+    kana_state_init(&t);
+    kana_operator_init(&h);
+    kana_operator_init(&y);
+    ok(kana_operator_hadamard(&h), "H, for the X basis");
+    ok(kana_state_plus(&s), "|+⟩");
+    ok(kana_state_measure_in_basis(&found, &t, &s, 0, &h, 0.5), "measured");
+    assert_eq(found[0], 0, "is always 0");
+    ok(kana_state_minus(&s), "|−⟩");
+    ok(kana_state_measure_in_basis(&found, &t, &s, 0, &h, 0.5), "measured");
+    assert_eq(found[0], 1, "is always 1");
+    assert_amplitude(&t, 0, R, 0.0, 0.0000000000000003, "and stays |−⟩");
+    assert_amplitude(&t, 1, -R, 0.0, 0.0000000000000003, "... whole");
+    ok(kana_operator_phase_s(&y), "S");
+    ok(kana_operator_dagger(&y, &y), "S†, in place");
+    ok(kana_operator_multiply(&y, &h, &y), "H S†, for the Y basis");
+    var a: *f64 = floats(4);
+    a[0] = R;
+    a[3] = R;
+    ok(kana_state_new(&s, a, 2), "|+i⟩");
+    var k = 0;
+    while (k < 3) {
+        ok(kana_state_measure_in_basis(&found, &t, &s, 0, &y, 0.4995 * f64_from(k)), "measured");
+        assert_eq(found[0], 0, "is always 0");
+        var z: KanaComplex;
+        ok(kana_state_inner_product(&z, &t, &s), "and its overlap with |+i⟩");
+        assert_near(_kana_hypot(z.re, z.im), 1.0, 0.0000000000000005, "... is 1");
+        k = k + 1;
+    }
+    refused(kana_state_measure_in_basis(&found, &t, &s, 5, &h, 0.5), KANA_ERR_INVALID_QUBIT_INDEX,
+      "a qubit it has not");
+    ok(kana_operator_cnot(&y), "a CNOT");
+    refused(kana_state_measure_in_basis(&found, &t, &s, 0, &y, 0.5), KANA_ERR_DIMENSION_MISMATCH, "is no basis");
+    var m: *f64 = floats(8);
+    m[0] = 1.0;
+    m[2] = 1.0;
+    m[6] = 1.0;
+    ok(kana_operator_new(&y, 2, m, 4), "a matrix that is not unitary");
+    refused(kana_state_measure_in_basis(&found, &t, &s, 0, &y, 0.5), KANA_ERR_NOT_UNITARY, "is none either");
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    kana_operator_drop(&h);
+    kana_operator_drop(&y);
+    return 0;
+}
+
+# A refused allocation leaves the output as it was.
+fn starved() {
+    test_group("no memory");
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var b: KanaBuf;
+    var found: i64[1];
+    kana_state_init(&s);
+    kana_state_init(&t, fail_after_n_allocs(0));
+    kana_buf_init(&b, fail_after_n_allocs(0));
+    ok(kana_state_plus(&s), "a state");
+    var r: f64 = 0.5;
+    refused(kana_state_zero(&t, 3), KANA_ERR_OUT_OF_MEMORY, "|000⟩");
+    refused(kana_state_clone(&t, &s), KANA_ERR_OUT_OF_MEMORY, "a copy");
+    refused(kana_state_tensor_product(&t, &s, &s), KANA_ERR_OUT_OF_MEMORY, "a product");
+    refused(kana_state_measure(&found, &t, &s, 0.5), KANA_ERR_OUT_OF_MEMORY, "a measurement");
+    refused(kana_state_measure_qubit(&found, &t, &s, 0, 0.5), KANA_ERR_OUT_OF_MEMORY, "... of one qubit");
+    refused(kana_state_sample(&b, &s, &r, 1), KANA_ERR_OUT_OF_MEMORY, "a sample");
+    refused(kana_state_probabilities(&b, &s), KANA_ERR_OUT_OF_MEMORY, "the probabilities");
+    assert_eq(kana_state_dimension(&t) + b.len, 0, "and nothing was made");
+    kana_state_drop(&s);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    fixed();
+    checked();
+    products();
+    chances();
+    measured();
+    one_measured();
+    sampled();
+    bloch();
+    bases();
+    starved();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

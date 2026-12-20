@@ -1,0 +1,181 @@
+# parallel.tcyr — 1.1.1's tests of parallel.rs: what several threads make is what one makes, to the last bit.
+
+#define KANA_PARALLEL
+
+include "tests/library.cyr"
+include "src/parallel.cyr"
+
+# 1 when the two states have the same bits.
+fn same_bits(a: *KanaStateVector, b: *KanaStateVector): i64 {
+    if (kana_state_dimension(a) != kana_state_dimension(b)) { return 0; }
+    return memeq(kana_state_amplitudes(a), kana_state_amplitudes(b), _KANA_C * kana_state_dimension(a));
+}
+
+# Every kind of target, with every number of threads up to nine, on a register large enough for all.
+# rust src/parallel.rs: par_kernels_match_sequential_at_every_level
+fn kernels_agree() {
+    test_group("threads agree with one");
+    var n = 11;
+    var base: KanaStateVector;
+    var one: KanaStateVector;
+    var many: KanaStateVector;
+    kana_state_init(&base);
+    kana_state_init(&one);
+    kana_state_init(&many);
+    random_seed(3);
+    random_state(&base, n);
+    var m: *f64 = floats(128);
+    var k = 0;
+    while (k < 128) { m[k] = random(); k = k + 1; }
+    var t: i64[3];
+    var bad = 0;
+    var threads = 1;
+    while (threads <= 9) {
+        kana_parallel_set_threads(threads);
+        k = 0;
+        while (k < 40) {
+            t[0] = (7 * k + threads) % n;
+            t[1] = (t[0] + 1 + k % (n - 1)) % n;
+            t[2] = (t[1] + 1) % n;
+            if (t[2] == t[0]) { t[2] = (t[2] + 1) % n; }
+            var on = 1 + k % 3;
+            ok(kana_state_clone(&one, &base), "a copy");
+            ok(kana_state_clone(&many, &base), "... and another");
+            _kana_apply_gate(kana_state_amplitudes(&one), n, &t, on, m);
+            _kana_apply_gate_on_threads(kana_state_amplitudes(&many), n, &t, on, m, 1);
+            if (same_bits(&one, &many) == 0) { bad = bad + 1; }
+            k = k + 1;
+        }
+        threads = threads + 1;
+    }
+    assert_eq(bad, 0, "360 gates, bit for bit");
+    kana_state_drop(&base);
+    kana_state_drop(&one);
+    kana_state_drop(&many);
+    return 0;
+}
+
+# A circuit on a register past the threshold, run on threads, is the same as by one.
+fn circuits_agree() {
+    test_group("a circuit on threads");
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    kana_circuit_init(&c);
+    kana_state_init(&s);
+    kana_state_init(&t);
+    ok(kana_circuit_qft(&c, 18), "a transform of 18 qubits");
+    kana_parallel_set_threads(1);
+    ok(kana_circuit_execute(&s, &c), "on one");
+    kana_parallel_set_threads(6);
+    ok(kana_circuit_execute(&t, &c), "on six");
+    assert_eq(same_bits(&s, &t), 1, "the same, bit for bit");
+    assert_chance(&t, 12345, _kana_half_pow(18), 0.0000000000000001, "and uniform");
+    var op: KanaOperator;
+    kana_operator_init(&op);
+    ok(kana_operator_hadamard(&op), "H");
+    ok(kana_apply_single_qubit_par(&t, &op, 3), "on a qubit");
+    ok(kana_apply_single_qubit_par(&t, &op, 3), "... twice");
+    ok(kana_operator_cnot(&op), "CNOT");
+    ok(kana_apply_two_qubit_par(&t, &op, 15, 0), "on two");
+    ok(kana_operator_toffoli(&op), "Toffoli");
+    ok(kana_apply_three_qubit_par(&t, &op, 1, 9, 4), "on three");
+    assert_near(kana_state_norm(&t), 1.0, 0.000000000000002, "of norm 1");
+    kana_operator_drop(&op);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# Small registers, and what is refused.
+# rust src/parallel.rs: small_states_use_sequential_path, invalid_input_leaves_state_unchanged
+fn small_and_refused() {
+    test_group("small registers, and what is refused");
+    var s: KanaStateVector;
+    var before: KanaStateVector;
+    var h: KanaOperator;
+    var cx: KanaOperator;
+    var tof: KanaOperator;
+    kana_state_init(&s);
+    kana_state_init(&before);
+    kana_operator_init(&h);
+    kana_operator_init(&cx);
+    kana_operator_init(&tof);
+    kana_operator_hadamard(&h);
+    kana_operator_cnot(&cx);
+    kana_operator_toffoli(&tof);
+    ok(kana_state_zero(&s, 2), "|00⟩");
+    ok(kana_apply_single_qubit_par(&s, &h, 0), "H(0)");
+    ok(kana_apply_two_qubit_par(&s, &cx, 0, 1), "CNOT(0, 1)");
+    assert_chance(&s, 3, 0.5, 0.0000000000000003, "a Bell pair");
+    random_seed(9);
+    random_state(&s, 4);
+    ok(kana_state_clone(&before, &s), "kept");
+    refused(kana_apply_single_qubit_par(&s, &h, 4), KANA_ERR_INVALID_QUBIT_INDEX, "a qubit it has not");
+    refused(kana_apply_single_qubit_par(&s, &cx, 0), KANA_ERR_DIMENSION_MISMATCH, "a CNOT on one");
+    refused(kana_apply_two_qubit_par(&s, &cx, 1, 1), KANA_ERR_INVALID_PARAMETER, "one qubit twice");
+    refused(kana_apply_three_qubit_par(&s, &tof, 0, 1, 9), KANA_ERR_INVALID_QUBIT_INDEX, "a third it has not");
+    assert_eq(same_bits(&s, &before), 1, "and the state is as it was");
+    kana_operator_drop(&h);
+    kana_operator_drop(&cx);
+    kana_operator_drop(&tof);
+    kana_state_drop(&s);
+    kana_state_drop(&before);
+    return 0;
+}
+
+# Samples on threads are the same samples.
+# rust src/parallel.rs: test_par_sample
+fn samples_agree() {
+    test_group("samples on threads");
+    var s: KanaStateVector;
+    var a: KanaBuf;
+    var b: KanaBuf;
+    kana_state_init(&s);
+    kana_buf_init(&a);
+    kana_buf_init(&b);
+    random_seed(1);
+    random_state(&s, 12);
+    var n = 40000;
+    var rs: *f64 = floats(n);
+    var k = 0;
+    while (k < n) { rs[k] = (f64_from(k) + 0.5) / f64_from(n); k = k + 1; }
+    kana_parallel_set_threads(7);
+    ok(kana_state_sample(&a, &s, rs, n), "on one");
+    ok(kana_sample_par(&b, &s, rs, n), "on seven");
+    assert(b.len == n && memeq(a.ptr, b.ptr, 8 * n) == 1, "the same 40,000");
+    ok(kana_sample_par(&b, &s, rs, 10), "only ten");
+    assert(b.len == 10 && memeq(a.ptr, b.ptr, 80) == 1, "... the same");
+    rs[39999] = 1.0;
+    refused(kana_sample_par(&b, &s, rs, n), KANA_ERR_INVALID_PARAMETER, "1 is no random number");
+    kana_buf_drop(&a);
+    kana_buf_drop(&b);
+    kana_state_drop(&s);
+    return 0;
+}
+
+# The number of threads.
+fn settings() {
+    test_group("how many");
+    _kana_threads = 0;
+    var n = kana_parallel_threads();
+    assert(n >= 1 && n <= 64, "as many as the system says, or four");
+    assert_eq(kana_parallel_set_threads(0), 1, "at least one");
+    assert_eq(kana_parallel_set_threads(1000), 64, "at most 64");
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    settings();
+    kernels_agree();
+    circuits_agree();
+    small_and_refused();
+    samples_agree();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

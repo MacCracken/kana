@@ -1,6 +1,6 @@
 # ADR-002: Compile-Time No-Cloning via Rust Ownership
 
-**Status**: Accepted
+**Status**: Superseded by [0007](../adr/0007-no-cloning-at-run-time.md): Cyrius has no move-only types
 
 ## Context
 

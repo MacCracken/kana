@@ -1,0 +1,201 @@
+# parallel.cyr — gates and samples of large registers on several threads.
+# spec: parallel.rs
+#
+# A bundle of its own, dist/kana-parallel.cyr, for programs that list the stdlib leaf `thread`. With KANA_PARALLEL
+# defined a circuit uses it for every register of _KANA_PARALLEL_QUBITS or more. The threads share out a gate's
+# groups, which have no amplitude in common, and run the kernels that one thread runs: the results are the same to the
+# last bit, however many there are.
+
+# The fewest groups of a gate, and the fewest samples, that a thread is started for. Starting one costs some 0.2 ms,
+# so each has to have more than that to do: the number of threads grows with the register.
+const _KANA_GROUPS_A_THREAD = 32768;
+const _KANA_SAMPLES_A_THREAD = 4096;
+
+# The smallest register that a circuit shares out: the first with groups for two threads.
+const _KANA_PARALLEL_QUBITS = 17;
+
+# The most threads used at once.
+const _KANA_THREADS_MAX = 64;
+
+# Linux's sched_getaffinity, by its number on each processor: the stdlib does not name it.
+#ifdef CYRIUS_TARGET_LINUX
+#ifdef CYRIUS_ARCH_AARCH64
+const _KANA_SYS_GETAFFINITY = 123;
+#else
+const _KANA_SYS_GETAFFINITY = 204;
+#endif
+#endif
+
+# How many threads to use, or 0 when that has not been asked or worked out yet.
+var _kana_threads = 0;
+
+# Sets how many threads are used, 1 to 64, the caller's among them. Returns the number in force. Call it before other
+# threads use kana.
+fn kana_parallel_set_threads(n): i64 {
+    if (n < 1) { n = 1; }
+    if (n > _KANA_THREADS_MAX) { n = _KANA_THREADS_MAX; }
+    _kana_threads = n;
+    return n;
+}
+
+# How many threads are used: what kana_parallel_set_threads set, else as many as there are processors for this process,
+# or 4 where the system does not say.
+fn kana_parallel_threads(): i64 {
+    if (_kana_threads > 0) { return _kana_threads; }
+    var count = 0;
+    #ifdef CYRIUS_TARGET_LINUX
+    var mask: i64[16];
+    memset(&mask, 0, 128);
+    var got = syscall(_KANA_SYS_GETAFFINITY, 0, 128, &mask);
+    var k = 0;
+    while (k < 1024 && got > 0) {
+        count = count + ((load8(&mask + k / 8) >> (k & 7)) & 1);
+        k = k + 1;
+    }
+    #endif
+    if (count < 1) { count = 4; }
+    return kana_parallel_set_threads(count);
+}
+
+# One thread's share of a gate, or of a number of samples.
+struct KanaShare {
+    amps: *f64;
+    plan: *KanaPlan;           # a gate
+    cdf: *KanaCdf;             # samples: their outcomes go to `out`
+    rs: *f64;
+    out: *i64;
+    from;
+    to;
+}
+
+# Does a share.
+fn _kana_share_run(s: *KanaShare): i64 {
+    if (s.cdf != 0) {
+        var rs: *f64 = s.rs;
+        var out: *i64 = s.out;
+        var k = s.from;
+        while (k < s.to) {
+            out[k] = _kana_cdf_sample(s.cdf, rs[k]);
+            k = k + 1;
+        }
+        return 0;
+    }
+    return _kana_apply_plan(s.amps, s.plan, s.from, s.to);
+}
+
+# Shares the `count` items of `whole`, a share of them all, out among the threads, at least `grain` to each, and returns
+# when all are done. A share whose thread cannot be started is done here.
+fn _kana_share_out(whole: *KanaShare, count, grain): i64 {
+    var shares: i64[448];                        # _KANA_THREADS_MAX KanaShares
+    var threads: i64[_KANA_THREADS_MAX];
+    var n = kana_parallel_threads();
+    if (n > count / grain) { n = count / grain; }
+    if (n < 1) { n = 1; }
+    var k = 0;
+    while (k < n) {
+        var s: *KanaShare = _kana_share_at(&shares, k);
+        memcpy(s, whole, sizeof(KanaShare));
+        s.from = count / n * k + count % n * k / n;
+        s.to = count / n * (k + 1) + count % n * (k + 1) / n;
+        threads[k] = 0;
+        if (k > 0) { threads[k] = thread_create(&_kana_share_run, s); }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < n) {
+        if (threads[k] == 0) { _kana_share_run(_kana_share_at(&shares, k)); }
+        k = k + 1;
+    }
+    k = 1;
+    while (k < n) {
+        if (threads[k] != 0) { thread_join(threads[k]); }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Share k of those at `shares`.
+#must_use
+fn _kana_share_at(shares, k): *KanaShare {
+    return shares + k * sizeof(KanaShare);
+}
+
+# Applies a gate as _kana_apply_gate does, on threads with at least `grain` groups each.
+fn _kana_apply_gate_on_threads(amps: *f64, n, targets: *i64, k, m: *f64, grain = _KANA_GROUPS_A_THREAD): i64 {
+    var whole: KanaShare;
+    memset(&whole, 0, sizeof(KanaShare));
+    whole.amps = amps;
+    var bits: i64[3];
+    var j = 0;
+    while (j < k) {
+        bits[j] = _kana_qubit_bit(n, targets[j]);
+        j = j + 1;
+    }
+    var plan: KanaPlan;
+    _kana_plan(&plan, &bits, k, m);
+    whole.plan = &plan;
+    return _kana_share_out(&whole, 1 << (n - k), grain);
+}
+
+# Applies the gate `op` to the `k` targets of `s`, on threads when it is large enough. An error leaves `s` as it was.
+fn _kana_apply_par(s: *KanaStateVector, op: *KanaOperator, targets: *i64, k, err: *KanaError): i64 {
+    var e = _kana_check_targets(s.num_qubits, targets, k, err);
+    if (e == KANA_ERR_NONE && op.dim != 1 << k) { e = _kana_dimension_mismatch(err, 1 << k, op.dim); }
+    if (e != KANA_ERR_NONE) {
+        #ifdef KANA_LOGGING
+        _kana_event(SK_ERROR, "parallel gate application rejected: state unchanged num_qubits={i} gate_dim={i}",
+          s.num_qubits, op.dim);
+        #endif
+        return e;
+    }
+    if (s.num_qubits < _KANA_PARALLEL_QUBITS) {
+        return _kana_apply_gate(s.amps.ptr, s.num_qubits, targets, k, op.elements.ptr);
+    }
+    return _kana_apply_gate_on_threads(s.amps.ptr, s.num_qubits, targets, k, op.elements.ptr);
+}
+
+# Applies the 2 × 2 operator `op` to one qubit of `s`, in place.
+fn kana_apply_single_qubit_par(s: *KanaStateVector, op: *KanaOperator, target, err: *KanaError = 0): i64 {
+    return _kana_apply_par(s, op, &target, 1, err);
+}
+
+# Applies the 4 × 4 operator `op`, indexed |q0 q1⟩, to two qubits of `s`, in place.
+fn kana_apply_two_qubit_par(s: *KanaStateVector, op: *KanaOperator, q0, q1, err: *KanaError = 0): i64 {
+    var targets: i64[2];
+    targets[0] = q0;
+    targets[1] = q1;
+    return _kana_apply_par(s, op, &targets, 2, err);
+}
+
+# Applies the 8 × 8 operator `op`, indexed |q0 q1 q2⟩, to three qubits of `s`, in place.
+fn kana_apply_three_qubit_par(s: *KanaStateVector, op: *KanaOperator, q0, q1, q2, err: *KanaError = 0): i64 {
+    var targets: i64[3];
+    targets[0] = q0;
+    targets[1] = q1;
+    targets[2] = q2;
+    return _kana_apply_par(s, op, &targets, 3, err);
+}
+
+# Makes `out` what kana_state_sample makes it, on threads when there are enough samples.
+fn kana_sample_par(out: *KanaBuf, s: *KanaStateVector, rs: *f64, n, err: *KanaError = 0): i64 {
+    if (n < 2 * _KANA_SAMPLES_A_THREAD) { return kana_state_sample(out, s, rs, n, err); }
+    var e = _kana_check_random(rs, n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var cdf: KanaCdf;
+    e = _kana_cdf(&cdf, s, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.owner);
+    if (_kana_buf_zeroed(&next, n, 8) != KANA_ERR_NONE) {
+        kana_buf_drop(_kana_cdf_sums(&cdf));
+        return _kana_no_memory(err);
+    }
+    var whole: KanaShare;
+    memset(&whole, 0, sizeof(KanaShare));
+    whole.cdf = &cdf;
+    whole.rs = rs;
+    whole.out = _kana_words(next.ptr);
+    _kana_share_out(&whole, n, _KANA_SAMPLES_A_THREAD);
+    kana_buf_drop(_kana_cdf_sums(&cdf));
+    return _kana_buf_move(out, &next);
+}

@@ -1,0 +1,58 @@
+[package]
+name = "kana"
+version = "${file:VERSION}"
+description = "Kana — quantum mechanics simulation: state vectors, operators, entanglement, circuits and time evolution"
+license = "GPL-3.0-only"
+repository = "https://github.com/MacCracken/kana"
+language = "cyrius"
+cyrius = "6.7.24"
+
+[build]
+entry = "src/main.cyr"
+output = "build/kana"
+dce = true
+
+# stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile. A leaf joins with its first caller,
+# so the list never names a module nothing uses. Beyond the scaffold's set:
+#   math        Rust's f64 max / clamp / copysign / total_cmp / is_finite
+#   ganita      src/mathx.cyr: the correctly rounded functions
+#   bayan       src/json.cyr: the JSON tree and serde_json's float text; src/owned.cyr: Rust `{}`'s text of an f64
+#   float_text  src/owned.cyr: Rust's `{:.N}` of an f64, in a message
+#   freelist    src/owned.cyr: the default owner of a KanaBuf, whose blocks are freed one by one
+#   sort        src/operator.cyr: the columns of a sparse product
+#   sakshi      src/logging.cyr, under -D KANA_LOGGING
+[deps]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "math", "ganita", "bayan", "float_text", "freelist", "sort", "sakshi"]
+
+# The core bundle, dist/kana.cyr, in dependency order; no src/ file includes another. 1.1.1's `state`, `operator`,
+# `entanglement` and `circuit` features are all in it: dead-code elimination drops what a program never calls. Its
+# `logging` is -D KANA_LOGGING, and the circuits' use of threads -D KANA_PARALLEL.
+[lib]
+modules = [
+    "src/constants.cyr",
+    "src/mathx.cyr",
+    "src/owned.cyr",
+    "src/error.cyr",
+    "src/logging.cyr",
+    "src/json.cyr",
+    "src/linalg.cyr",
+    "src/kernels.cyr",
+    "src/state.cyr",
+    "src/operator.cyr",
+    "src/entanglement.cyr",
+    "src/dynamics.cyr",
+    "src/circuit.cyr",
+    "src/safe.cyr",
+]
+
+# What needs more of the stdlib than the core, a bundle each: a program lists dist/kana-<name>.cyr after dist/kana.cyr.
+[lib.parallel]
+modules = ["src/parallel.cyr"]
+
+[lib.ai]
+modules = ["src/ai.cyr"]
+
+# Test, bench and fuzz compiles only. `thread` is what src/parallel.cyr stands on, and `sandhi` and what it asks for what
+# src/ai.cyr does; a program that takes one of those bundles lists them itself.
+[test]
+stdlib = ["assert", "bench", "thread", "net", "sandhi", "tls", "async", "random", "fdlopen", "dynlib"]

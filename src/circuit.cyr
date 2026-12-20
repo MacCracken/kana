@@ -1,0 +1,1390 @@
+# circuit.cyr — circuits: gates in order on a register, the algorithms built of them, what runs them, shortens them, and
+# writes them as OpenQASM 2.0, as a diagram and as JSON.
+# spec: circuit.rs
+#
+# The `out` records are state.cyr's: initialised before, freed and replaced on success, as they were on failure. A
+# circuit is initialised with its number of qubits.
+
+# A gate on one to three qubits: its name, for display and JSON, and its operator, of dimension 2^count. A measurement
+# is the gate named "M", and has none; nor has a gate read from JSON.
+struct KanaGate {
+    name: KanaBuf;             # bytes, with a NUL after them that `len` does not count
+    op: KanaOperator;
+    targets: i64[3];
+    count;                     # how many targets there are
+}
+
+# A circuit. It owns its gates: call kana_circuit_init on a new one before anything else, and kana_circuit_drop when
+# done with it.
+struct KanaCircuit {
+    gates: KanaBuf;            # KanaGates
+    num_qubits;
+}
+
+# What a measurement in a circuit found: the qubit, and 0 or 1.
+struct KanaMeasurement { qubit; bit; }
+
+# What an oracle is called with: the circuit to add its gates to, the `count` input qubits, words at `qubits`, and the
+# output qubit, or -1 for an oracle that has none.
+struct KanaOracleCall { circuit: *KanaCircuit; qubits: *i64; count; output; }
+
+# ── gates ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `g` a new gate with nothing in it, its memory to come from the Allocator `owner` (0: the freelist).
+fn kana_gate_init(g: *KanaGate, owner = 0): i64 {
+    g.count = 0;
+    kana_buf_init(_kana_gate_name(g), owner);
+    return kana_operator_init(_kana_gate_op(g), owner);
+}
+
+# Frees what `g` holds and leaves it with nothing, with the same owner.
+fn kana_gate_drop(g: *KanaGate): i64 {
+    g.count = 0;
+    kana_buf_drop(_kana_gate_name(g));
+    return kana_operator_drop(_kana_gate_op(g));
+}
+
+# The name's buffer inside `g`.
+#must_use
+fn _kana_gate_name(g: *KanaGate): *KanaBuf {
+    return g;
+}
+
+# The operator inside `g`.
+#must_use
+fn _kana_gate_op(g: *KanaGate): *KanaOperator {
+    var p = g;
+    return p + offsetof(KanaGate, op);
+}
+
+# The targets inside `g`.
+#must_use
+fn _kana_gate_targets(g: *KanaGate): *i64 {
+    var p = g;
+    return p + offsetof(KanaGate, targets);
+}
+
+# The gate's name as a C string.
+#must_use
+fn _kana_gate_text(g: *KanaGate): cstring {
+    if (g.name.ptr == 0) { return ""; }
+    return g.name.ptr;
+}
+
+# Appends the `n` bytes at `p` to the gate's name.
+#must_use
+fn _kana_gate_rename(g: *KanaGate, p, n): i64 {
+    var name: *KanaBuf = _kana_gate_name(g);
+    var e = _kana_buf_reserve(name, name.len + n + 1, 1);
+    if (e != KANA_ERR_NONE) { return e; }
+    e = _kana_buf_append(name, p, n, 1);
+    store8(name.ptr + name.len, 0);
+    return e;
+}
+
+# 1 when the gate's name is the C string `s`.
+#must_use
+fn _kana_gate_is(g: *KanaGate, s: cstring): i64 {
+    var n = strlen(s);
+    if (g.name.len != n) { return 0; }
+    return n == 0 || memeq(g.name.ptr, s, n) == 1;
+}
+
+# 1 for a measurement.
+#must_use
+fn _kana_gate_measures(g: *KanaGate): i64 {
+    return _kana_gate_is(g, "M");
+}
+
+# Makes `out`, a new gate, a copy of `g`.
+fn _kana_gate_clone(out: *KanaGate, g: *KanaGate, err: *KanaError): i64 {
+    if (_kana_gate_rename(out, g.name.ptr, g.name.len) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    memcpy(_kana_gate_targets(out), _kana_gate_targets(g), 24);
+    out.count = g.count;
+    if (g.op.dim == 0) { return KANA_ERR_NONE; }
+    return kana_operator_clone(_kana_gate_op(out), _kana_gate_op(g), err);
+}
+
+# The gates that have one matrix, and so one name.
+enum KanaFixedGate {
+    _KANA_GATE_H = 0;
+    _KANA_GATE_X = 1;
+    _KANA_GATE_Y = 2;
+    _KANA_GATE_Z = 3;
+    _KANA_GATE_S = 4;
+    _KANA_GATE_T = 5;
+    _KANA_GATE_CNOT = 6;
+    _KANA_GATE_CZ = 7;
+    _KANA_GATE_SWAP = 8;
+    _KANA_GATE_TOFFOLI = 9;
+    _KANA_GATE_FREDKIN = 10;
+    _KANA_GATE_COUNT = 11;
+}
+
+# The name of a fixed gate in a circuit.
+#must_use
+#pure
+fn _kana_fixed_name(kind): cstring {
+    match kind {
+        _KANA_GATE_H => { return "H"; }
+        _KANA_GATE_X => { return "X"; }
+        _KANA_GATE_Y => { return "Y"; }
+        _KANA_GATE_Z => { return "Z"; }
+        _KANA_GATE_S => { return "S"; }
+        _KANA_GATE_T => { return "T"; }
+        _KANA_GATE_CNOT => { return "CNOT"; }
+        _KANA_GATE_CZ => { return "CZ"; }
+        _KANA_GATE_SWAP => { return "SWAP"; }
+        _KANA_GATE_TOFFOLI => { return "Toffoli"; }
+        _ => { return "Fredkin"; }
+    }
+    return "Fredkin";
+}
+
+# The name of a fixed gate in OpenQASM's qelib1.inc.
+#must_use
+#pure
+fn _kana_fixed_qasm(kind): cstring {
+    match kind {
+        _KANA_GATE_H => { return "h"; }
+        _KANA_GATE_X => { return "x"; }
+        _KANA_GATE_Y => { return "y"; }
+        _KANA_GATE_Z => { return "z"; }
+        _KANA_GATE_S => { return "s"; }
+        _KANA_GATE_T => { return "t"; }
+        _KANA_GATE_CNOT => { return "cx"; }
+        _KANA_GATE_CZ => { return "cz"; }
+        _KANA_GATE_SWAP => { return "swap"; }
+        _KANA_GATE_TOFFOLI => { return "ccx"; }
+        _ => { return "cswap"; }
+    }
+    return "cswap";
+}
+
+# How many qubits a fixed gate is on.
+#must_use
+#pure
+fn _kana_fixed_qubits(kind): i64 {
+    if (kind < _KANA_GATE_CNOT) { return 1; }
+    if (kind < _KANA_GATE_TOFFOLI) { return 2; }
+    return 3;
+}
+
+# Makes `out` the operator of a fixed gate.
+fn _kana_fixed_operator(out: *KanaOperator, kind, err: *KanaError): i64 {
+    match kind {
+        _KANA_GATE_H => { return kana_operator_hadamard(out, err); }
+        _KANA_GATE_X => { return kana_operator_pauli_x(out, err); }
+        _KANA_GATE_Y => { return kana_operator_pauli_y(out, err); }
+        _KANA_GATE_Z => { return kana_operator_pauli_z(out, err); }
+        _KANA_GATE_S => { return kana_operator_phase_s(out, err); }
+        _KANA_GATE_T => { return kana_operator_phase_t(out, err); }
+        _KANA_GATE_CNOT => { return kana_operator_cnot(out, err); }
+        _KANA_GATE_CZ => { return kana_operator_cz(out, err); }
+        _KANA_GATE_SWAP => { return kana_operator_swap(out, err); }
+        _KANA_GATE_TOFFOLI => { return kana_operator_toffoli(out, err); }
+        _ => { return kana_operator_fredkin(out, err); }
+    }
+    return kana_operator_fredkin(out, err);
+}
+
+# ── a circuit and its gates ─────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `c` a new circuit on `num_qubits` qubits with no gate, its memory to come from the Allocator `owner` (0: the
+# freelist). A negative number is KANA_ERR_INVALID_PARAMETER, and makes it a circuit on none.
+fn kana_circuit_init(c: *KanaCircuit, num_qubits = 0, owner = 0): i64 {
+    kana_buf_init(_kana_circuit_gates(c), owner);
+    c.num_qubits = 0;
+    if (num_qubits < 0) { return KANA_ERR_INVALID_PARAMETER; }
+    c.num_qubits = num_qubits;
+    return KANA_ERR_NONE;
+}
+
+# Frees what `c` holds and leaves it a circuit on no qubit, with the same owner.
+fn kana_circuit_drop(c: *KanaCircuit): i64 {
+    var k = 0;
+    while (k < c.gates.len) {
+        kana_gate_drop(_kana_gate_at(c, k));
+        k = k + 1;
+    }
+    c.num_qubits = 0;
+    return kana_buf_drop(_kana_circuit_gates(c));
+}
+
+# The gates' buffer inside `c`.
+#must_use
+fn _kana_circuit_gates(c: *KanaCircuit): *KanaBuf {
+    return c;
+}
+
+# Gate k of `c`, which has it.
+#must_use
+fn _kana_gate_at(c: *KanaCircuit, k): *KanaGate {
+    return c.gates.ptr + k * sizeof(KanaGate);
+}
+
+# Gives `out` what `next` holds in place of its own, when `e` is KANA_ERR_NONE, and frees that otherwise. Returns `e`.
+fn _kana_circuit_take(out: *KanaCircuit, next: *KanaCircuit, e): i64 {
+    if (e != KANA_ERR_NONE) {
+        kana_circuit_drop(next);
+        return e;
+    }
+    kana_circuit_drop(out);
+    out.num_qubits = next.num_qubits;
+    return _kana_buf_move(_kana_circuit_gates(out), _kana_circuit_gates(next));
+}
+
+# Makes `out` a copy of `c`.
+fn kana_circuit_clone(out: *KanaCircuit, c: *KanaCircuit, err: *KanaError = 0): i64 {
+    var next: KanaCircuit;
+    kana_circuit_init(&next, c.num_qubits, out.gates.owner);
+    var e = KANA_ERR_NONE;
+    var k = 0;
+    while (k < c.gates.len && e == KANA_ERR_NONE) {
+        e = _kana_circuit_add_copy(&next, _kana_gate_at(c, k), err);
+        k = k + 1;
+    }
+    return _kana_circuit_take(out, &next, e);
+}
+
+# How many qubits the circuit is on.
+#must_use
+fn kana_circuit_num_qubits(c: *KanaCircuit): i64 {
+    return c.num_qubits;
+}
+
+# How many gates the circuit has, its measurements included.
+#must_use
+fn kana_circuit_num_gates(c: *KanaCircuit): i64 {
+    return c.gates.len;
+}
+
+# Adds the gate `g`, whose memory goes to the circuit, or is freed when there is no room for it.
+fn _kana_circuit_put(c: *KanaCircuit, g: *KanaGate, err: *KanaError): i64 {
+    if (_kana_buf_append(_kana_circuit_gates(c), g, 1, sizeof(KanaGate)) == KANA_ERR_NONE) { return KANA_ERR_NONE; }
+    kana_gate_drop(g);
+    return _kana_no_memory(err);
+}
+
+# Adds a copy of the gate `g`.
+fn _kana_circuit_add_copy(c: *KanaCircuit, g: *KanaGate, err: *KanaError): i64 {
+    var copy: KanaGate;
+    kana_gate_init(&copy, c.gates.owner);
+    var e = _kana_gate_clone(&copy, g, err);
+    if (e == KANA_ERR_NONE) { return _kana_circuit_put(c, &copy, err); }
+    kana_gate_drop(&copy);
+    return e;
+}
+
+# KANA_ERR_NONE when the `k` targets at `targets` are qubits of `num_qubits`, each a different one.
+fn _kana_check_targets(num_qubits, targets: *i64, k, err: *KanaError): i64 {
+    var i = 0;
+    while (i < k) {
+        var t = targets[i];
+        if (t < 0 || t >= num_qubits) { return _kana_invalid_qubit(err, t, num_qubits); }
+        var j = 0;
+        while (j < i) {
+            if (targets[j] == t) { return _kana_invalid(err, "{i}-qubit gate targets must be distinct", k); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# Adds the gate `name` with a copy of the operator `op` on the `k` targets at `targets`.
+fn _kana_circuit_add(c: *KanaCircuit, name: cstring, targets: *i64, k, op: *KanaOperator, err: *KanaError): i64 {
+    if (load8(name) == 77 && load8(name + 1) == 0) {
+        return _kana_invalid(err, "gate name \"M\" is reserved for measurement");
+    }
+    var e = _kana_check_targets(c.num_qubits, targets, k, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    if (op.dim != 1 << k) { return _kana_dimension_mismatch(err, 1 << k, op.dim); }
+    var g: KanaGate;
+    kana_gate_init(&g, c.gates.owner);
+    e = kana_operator_clone(_kana_gate_op(&g), op, err);
+    return _kana_circuit_finish(c, &g, name, targets, k, e, err);
+}
+
+# Names and places the new gate `g`, whose operator is made, and adds it. `e` is what making the operator came to: an
+# error frees the gate and is returned.
+fn _kana_circuit_finish(c: *KanaCircuit, g: *KanaGate, name: cstring, targets: *i64, k, e, err: *KanaError): i64 {
+    if (e == KANA_ERR_NONE && _kana_gate_rename(g, name, strlen(name)) != KANA_ERR_NONE) { e = _kana_no_memory(err); }
+    if (e != KANA_ERR_NONE) {
+        kana_gate_drop(g);
+        return e;
+    }
+    memset(_kana_gate_targets(g), 0, 24);
+    memcpy(_kana_gate_targets(g), targets, 8 * k);
+    g.count = k;
+    return _kana_circuit_put(c, g, err);
+}
+
+# Adds a fixed gate on the qubits a, b and d, those of them that it is on.
+fn _kana_circuit_fixed(c: *KanaCircuit, kind, a, b, d, err: *KanaError): i64 {
+    var targets: i64[3];
+    targets[0] = a;
+    targets[1] = b;
+    targets[2] = d;
+    var k = _kana_fixed_qubits(kind);
+    var e = _kana_check_targets(c.num_qubits, &targets, k, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var g: KanaGate;
+    kana_gate_init(&g, c.gates.owner);
+    e = _kana_fixed_operator(_kana_gate_op(&g), kind, err);
+    return _kana_circuit_finish(c, &g, _kana_fixed_name(kind), &targets, k, e, err);
+}
+
+# Adds a one-qubit gate. `op` must be 2 × 2; it is copied. The name "M" is a measurement's.
+fn kana_circuit_add_gate(c: *KanaCircuit, name: cstring, target, op: *KanaOperator, err: *KanaError = 0): i64 {
+    return _kana_circuit_add(c, name, &target, 1, op, err);
+}
+
+# Adds a two-qubit gate, for a controlled one with the control first. `op` must be 4 × 4, indexed |q0 q1⟩; it is copied.
+fn kana_circuit_add_two_qubit_gate(c: *KanaCircuit, name: cstring, q0, q1, op: *KanaOperator,
+  err: *KanaError = 0): i64 {
+    var targets: i64[2];
+    targets[0] = q0;
+    targets[1] = q1;
+    return _kana_circuit_add(c, name, &targets, 2, op, err);
+}
+
+# Adds a three-qubit gate. `op` must be 8 × 8, indexed |q0 q1 q2⟩; it is copied.
+fn kana_circuit_add_three_qubit_gate(c: *KanaCircuit, name: cstring, q0, q1, q2, op: *KanaOperator,
+  err: *KanaError = 0): i64 {
+    var targets: i64[3];
+    targets[0] = q0;
+    targets[1] = q1;
+    targets[2] = q2;
+    return _kana_circuit_add(c, name, &targets, 3, op, err);
+}
+
+# Adds Hadamard's gate.
+fn kana_circuit_hadamard(c: *KanaCircuit, target, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_H, target, 0, 0, err);
+}
+
+# Adds Pauli's X.
+fn kana_circuit_pauli_x(c: *KanaCircuit, target, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_X, target, 0, 0, err);
+}
+
+# Adds Pauli's Y.
+fn kana_circuit_pauli_y(c: *KanaCircuit, target, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_Y, target, 0, 0, err);
+}
+
+# Adds Pauli's Z.
+fn kana_circuit_pauli_z(c: *KanaCircuit, target, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_Z, target, 0, 0, err);
+}
+
+# Adds the gate S.
+fn kana_circuit_phase_s(c: *KanaCircuit, target, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_S, target, 0, 0, err);
+}
+
+# Adds the gate T.
+fn kana_circuit_phase_t(c: *KanaCircuit, target, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_T, target, 0, 0, err);
+}
+
+# Adds a CNOT.
+fn kana_circuit_cnot(c: *KanaCircuit, control, target, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_CNOT, control, target, 0, err);
+}
+
+# Adds a controlled Z, which is the same either way round.
+fn kana_circuit_cz(c: *KanaCircuit, a, b, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_CZ, a, b, 0, err);
+}
+
+# Adds a SWAP.
+fn kana_circuit_swap(c: *KanaCircuit, a, b, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_SWAP, a, b, 0, err);
+}
+
+# Adds Toffoli's gate: `target` flips when both controls are |1⟩.
+fn kana_circuit_toffoli(c: *KanaCircuit, control_a, control_b, target, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_TOFFOLI, control_a, control_b, target, err);
+}
+
+# Adds Fredkin's gate: the targets change places when the control is |1⟩.
+fn kana_circuit_fredkin(c: *KanaCircuit, control, target_a, target_b, err: *KanaError = 0): i64 {
+    return _kana_circuit_fixed(c, _KANA_GATE_FREDKIN, control, target_a, target_b, err);
+}
+
+# Adds the controlled `u`, a one-qubit operator.
+fn kana_circuit_controlled_u(c: *KanaCircuit, control, target, u: *KanaOperator, err: *KanaError = 0): i64 {
+    var targets: i64[2];
+    targets[0] = control;
+    targets[1] = target;
+    var g: KanaGate;
+    kana_gate_init(&g, c.gates.owner);
+    var e = kana_operator_controlled(_kana_gate_op(&g), u, err);
+    if (e == KANA_ERR_NONE) { e = _kana_check_targets(c.num_qubits, &targets, 2, err); }
+    return _kana_circuit_finish(c, &g, "CU", &targets, 2, e, err);
+}
+
+# Adds a rotation by theta: around X, Y or Z for `axis` 0, 1 or 2.
+fn _kana_circuit_turn(c: *KanaCircuit, axis, target, theta: f64, err: *KanaError): i64 {
+    var g: KanaGate;
+    kana_gate_init(&g, c.gates.owner);
+    var name = "Rz";
+    var e = _kana_check_targets(c.num_qubits, &target, 1, err);
+    if (e == KANA_ERR_NONE) {
+        if (axis == 0) {
+            name = "Rx";
+            e = kana_operator_rx(_kana_gate_op(&g), theta, err);
+        } elif (axis == 1) {
+            name = "Ry";
+            e = kana_operator_ry(_kana_gate_op(&g), theta, err);
+        } else {
+            e = kana_operator_rz(_kana_gate_op(&g), theta, err);
+        }
+    }
+    return _kana_circuit_finish(c, &g, name, &target, 1, e, err);
+}
+
+# Adds the rotation around X by theta.
+fn kana_circuit_rx(c: *KanaCircuit, target, theta: f64, err: *KanaError = 0): i64 {
+    return _kana_circuit_turn(c, 0, target, theta, err);
+}
+
+# Adds the rotation around Y by theta.
+fn kana_circuit_ry(c: *KanaCircuit, target, theta: f64, err: *KanaError = 0): i64 {
+    return _kana_circuit_turn(c, 1, target, theta, err);
+}
+
+# Adds the rotation around Z by theta.
+fn kana_circuit_rz(c: *KanaCircuit, target, theta: f64, err: *KanaError = 0): i64 {
+    return _kana_circuit_turn(c, 2, target, theta, err);
+}
+
+# Adds a controlled phase by phi.
+fn _kana_circuit_controlled_phase(c: *KanaCircuit, control, target, phi: f64, err: *KanaError): i64 {
+    var targets: i64[2];
+    targets[0] = control;
+    targets[1] = target;
+    var g: KanaGate;
+    kana_gate_init(&g, c.gates.owner);
+    var e = _kana_operator_controlled_phase(_kana_gate_op(&g), phi, err);
+    return _kana_circuit_finish(c, &g, "CP", &targets, 2, e, err);
+}
+
+# Adds a measurement. kana_circuit_execute_with_measurement makes it, and kana_circuit_execute passes over it.
+fn kana_circuit_measure(c: *KanaCircuit, target, err: *KanaError = 0): i64 {
+    var g: KanaGate;
+    kana_gate_init(&g, c.gates.owner);
+    var e = _kana_check_targets(c.num_qubits, &target, 1, err);
+    return _kana_circuit_finish(c, &g, "M", &target, 1, e, err);
+}
+
+# Adds the fixed one-qubit gate `kind` to each of the qubits 0 to n − 1.
+fn _kana_circuit_layer(c: *KanaCircuit, kind, n, err: *KanaError): i64 {
+    var e = KANA_ERR_NONE;
+    var q = 0;
+    while (q < n && e == KANA_ERR_NONE) {
+        e = _kana_circuit_fixed(c, kind, q, 0, 0, err);
+        q = q + 1;
+    }
+    return e;
+}
+
+# Measures each of the qubits 0 to n − 1.
+fn _kana_circuit_measure_all(c: *KanaCircuit, n, err: *KanaError): i64 {
+    var e = KANA_ERR_NONE;
+    var q = 0;
+    while (q < n && e == KANA_ERR_NONE) {
+        e = kana_circuit_measure(c, q, err);
+        q = q + 1;
+    }
+    return e;
+}
+
+# ── protocols and algorithms ────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` the circuit that teleports the state of qubit 0 to qubit 2, qubits 1 and 2 being the shared Bell pair:
+# H(1), CNOT(1, 2), CNOT(0, 1), H(0), and the measurements of 0 and 1. kana_circuit_teleportation_correction adds what
+# their results call for.
+fn kana_circuit_teleportation(out: *KanaCircuit, err: *KanaError = 0): i64 {
+    var c: KanaCircuit;
+    kana_circuit_init(&c, 3, out.gates.owner);
+    var e = kana_circuit_hadamard(&c, 1, err);
+    if (e == KANA_ERR_NONE) { e = kana_circuit_cnot(&c, 1, 2, err); }
+    if (e == KANA_ERR_NONE) { e = kana_circuit_cnot(&c, 0, 1, err); }
+    if (e == KANA_ERR_NONE) { e = kana_circuit_hadamard(&c, 0, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_measure_all(&c, 2, err); }
+    return _kana_circuit_take(out, &c, e);
+}
+
+# Adds the gates on qubit 2 that finish a teleportation in which qubits 0 and 1 were measured as m0 and m1.
+fn kana_circuit_teleportation_correction(c: *KanaCircuit, m0, m1, err: *KanaError = 0): i64 {
+    var e = KANA_ERR_NONE;
+    if (m1 == 1) { e = kana_circuit_pauli_x(c, 2, err); }
+    if (m0 == 1 && e == KANA_ERR_NONE) { e = kana_circuit_pauli_z(c, 2, err); }
+    return e;
+}
+
+# Makes `out` the circuit that sends the two bits b0 and b1, each 0 or 1, in one qubit of a Bell pair, and measures them
+# from qubits 0 and 1.
+fn kana_circuit_superdense_coding(out: *KanaCircuit, b0, b1, err: *KanaError = 0): i64 {
+    var c: KanaCircuit;
+    kana_circuit_init(&c, 2, out.gates.owner);
+    var e = kana_circuit_hadamard(&c, 0, err);
+    if (e == KANA_ERR_NONE) { e = kana_circuit_cnot(&c, 0, 1, err); }
+    if (e == KANA_ERR_NONE && b1 != 0) { e = kana_circuit_pauli_x(&c, 0, err); }
+    if (e == KANA_ERR_NONE && b0 != 0) { e = kana_circuit_pauli_z(&c, 0, err); }
+    if (e == KANA_ERR_NONE) { e = kana_circuit_cnot(&c, 0, 1, err); }
+    if (e == KANA_ERR_NONE) { e = kana_circuit_hadamard(&c, 0, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_measure_all(&c, 2, err); }
+    return _kana_circuit_take(out, &c, e);
+}
+
+# The most qubits of a circuit that an algorithm is built for. 1.1.1 has no bound, but a state has KANA_MAX_QUBITS.
+const _KANA_BUILD_MAX = 1048576;
+
+# Calls the oracle `oracle(ctx, call)` to add its gates to `c`, whose input qubits are 0 to n − 1. An oracle of 0 adds
+# none. Returns what it returns, which is a code.
+fn _kana_call_oracle(c: *KanaCircuit, n, output, oracle, ctx, err: *KanaError): i64 {
+    if (oracle == 0) { return KANA_ERR_NONE; }
+    var qubits: KanaBuf;
+    kana_buf_init(&qubits, 0);
+    if (_kana_buf_zeroed(&qubits, n, 8) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var q = 0;
+    while (q < n) {
+        store64(qubits.ptr + 8 * q, q);
+        q = q + 1;
+    }
+    var call: KanaOracleCall;
+    call.circuit = c;
+    call.qubits = _kana_words(qubits.ptr);
+    call.count = n;
+    call.output = output;
+    var e = fncall2(oracle, ctx, &call);
+    kana_buf_drop(&qubits);
+    return e;
+}
+
+# KANA_ERR_NONE for a number of qubits that an algorithm can be built for.
+fn _kana_check_build(n, err: *KanaError): i64 {
+    if (n >= 0 && n <= _KANA_BUILD_MAX) { return KANA_ERR_NONE; }
+    return _kana_invalid(err, "a circuit's qubits must be 0..={i}, got {i}", _KANA_BUILD_MAX, n);
+}
+
+# Makes `out` Deutsch and Jozsa's circuit for a function of n qubits: it measures them all as 0 when the function is
+# constant, and not all when it is balanced. The oracle is `oracle(ctx, call)`, call being a *KanaOracleCall: it adds
+# the gates that flip the output qubit, n, where the function of the inputs is 1, and returns 0, or a code that ends
+# the build.
+fn kana_circuit_deutsch_jozsa(out: *KanaCircuit, n, oracle, ctx, err: *KanaError = 0): i64 {
+    var e = _kana_check_build(n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var c: KanaCircuit;
+    kana_circuit_init(&c, n + 1, out.gates.owner);
+    e = kana_circuit_pauli_x(&c, n, err);
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_layer(&c, _KANA_GATE_H, n + 1, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_call_oracle(&c, n, n, oracle, ctx, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_layer(&c, _KANA_GATE_H, n, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_measure_all(&c, n, err); }
+    return _kana_circuit_take(out, &c, e);
+}
+
+# Makes `out` Grover's search of n qubits with `iterations` rounds, best at about π/4 √(2^n). The oracle is
+# `oracle(ctx, call)`, call being a *KanaOracleCall: it adds the gates that change the sign of the states sought, and
+# returns 0, or a code that ends the build. It is called once a round.
+#
+# For n above 3 the circuit has n − 3 more qubits, from n on, which each round gives back as |0⟩. For n = 0 it has none,
+# and the oracle is not called.
+fn kana_circuit_grover(out: *KanaCircuit, n, iterations, oracle, ctx, err: *KanaError = 0): i64 {
+    var e = _kana_check_build(n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    if (iterations < 0) { return _kana_invalid(err, "a count must not be negative, got {i}", iterations); }
+    var spare = 0;
+    if (n > 3) { spare = n - 3; }
+    var c: KanaCircuit;
+    kana_circuit_init(&c, n + spare, out.gates.owner);
+    e = _kana_circuit_layer(&c, _KANA_GATE_H, n, err);
+    var k = 0;
+    while (n > 0 && k < iterations && e == KANA_ERR_NONE) {
+        e = _kana_call_oracle(&c, n, -1, oracle, ctx, err);
+        # The reflection about the uniform state: H, X, a sign for |1…1⟩, X, H.
+        if (e == KANA_ERR_NONE) { e = _kana_circuit_layer(&c, _KANA_GATE_H, n, err); }
+        if (e == KANA_ERR_NONE) { e = _kana_circuit_layer(&c, _KANA_GATE_X, n, err); }
+        if (e == KANA_ERR_NONE) { e = _kana_circuit_all_ones_sign(&c, n, err); }
+        if (e == KANA_ERR_NONE) { e = _kana_circuit_layer(&c, _KANA_GATE_X, n, err); }
+        if (e == KANA_ERR_NONE) { e = _kana_circuit_layer(&c, _KANA_GATE_H, n, err); }
+        k = k + 1;
+    }
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_measure_all(&c, n, err); }
+    return _kana_circuit_take(out, &c, e);
+}
+
+# Adds the gates that change the sign of |1…1⟩ of the qubits 0 to n − 1, at least one: a Z, a CZ, or an H on each side
+# of a many-controlled X on the last qubit. Past three qubits that is a chain of Toffolis, which gathers the first n −
+# 2 in the n − 3 spare qubits from n on, and then gives those back.
+fn _kana_circuit_all_ones_sign(c: *KanaCircuit, n, err: *KanaError): i64 {
+    if (n == 1) { return kana_circuit_pauli_z(c, 0, err); }
+    if (n == 2) { return kana_circuit_cz(c, 0, 1, err); }
+    var last = n - 1;
+    var e = kana_circuit_hadamard(c, last, err);
+    if (n == 3) {
+        if (e == KANA_ERR_NONE) { e = kana_circuit_toffoli(c, 0, 1, last, err); }
+    } else {
+        var q = 1;
+        while (q <= n - 3 && e == KANA_ERR_NONE) {
+            e = _kana_circuit_gather(c, n, q, err);
+            q = q + 1;
+        }
+        if (e == KANA_ERR_NONE) { e = kana_circuit_toffoli(c, n - 2, n + n - 4, last, err); }
+        while (q > 1 && e == KANA_ERR_NONE) {
+            q = q - 1;
+            e = _kana_circuit_gather(c, n, q, err);
+        }
+    }
+    if (e == KANA_ERR_NONE) { e = kana_circuit_hadamard(c, last, err); }
+    return e;
+}
+
+# Adds the Toffoli that gathers qubit q, 1 to n − 3, in the spare qubit n + q − 1: with qubit 0, or with the spare
+# before it.
+fn _kana_circuit_gather(c: *KanaCircuit, n, q, err: *KanaError): i64 {
+    if (q == 1) { return kana_circuit_toffoli(c, 0, 1, n, err); }
+    return kana_circuit_toffoli(c, q, n + q - 2, n + q - 1, err);
+}
+
+# Makes `out` the quantum Fourier transform of n qubits: |j⟩ → (1/√N) Σ e^(2πijk/N) |k⟩, N = 2^n.
+fn kana_circuit_qft(out: *KanaCircuit, n, err: *KanaError = 0): i64 {
+    var e = _kana_check_build(n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var c: KanaCircuit;
+    kana_circuit_init(&c, n, out.gates.owner);
+    var j = 0;
+    while (j < n && e == KANA_ERR_NONE) {
+        e = kana_circuit_hadamard(&c, j, err);
+        var k = j + 1;
+        while (k < n && e == KANA_ERR_NONE) {
+            e = _kana_circuit_controlled_phase(&c, k, j, _KANA_PI * _kana_half_pow(k - j), err);
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_reverse(&c, n, err); }
+    return _kana_circuit_take(out, &c, e);
+}
+
+# Makes `out` the inverse of the quantum Fourier transform of n qubits.
+fn kana_circuit_inverse_qft(out: *KanaCircuit, n, err: *KanaError = 0): i64 {
+    var e = _kana_check_build(n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var c: KanaCircuit;
+    kana_circuit_init(&c, n, out.gates.owner);
+    e = _kana_circuit_reverse(&c, n, err);
+    var j = n - 1;
+    while (j >= 0 && e == KANA_ERR_NONE) {
+        var k = n - 1;
+        while (k > j && e == KANA_ERR_NONE) {
+            e = _kana_circuit_controlled_phase(&c, k, j, -_KANA_PI * _kana_half_pow(k - j), err);
+            k = k - 1;
+        }
+        if (e == KANA_ERR_NONE) { e = kana_circuit_hadamard(&c, j, err); }
+        j = j - 1;
+    }
+    return _kana_circuit_take(out, &c, e);
+}
+
+# Adds the SWAPs that turn the order of the n qubits round.
+fn _kana_circuit_reverse(c: *KanaCircuit, n, err: *KanaError): i64 {
+    var e = KANA_ERR_NONE;
+    var i = 0;
+    while (i < n / 2 && e == KANA_ERR_NONE) {
+        e = kana_circuit_swap(c, i, n - 1 - i, err);
+        i = i + 1;
+    }
+    return e;
+}
+
+# Makes `out` a hardware-efficient ansatz for a variational eigensolver: in each of `n_layers` layers an Ry and an Rz on
+# every qubit, and then CNOTs between neighbours. Its angles are the `count` f64s at `params`, 2 n_qubits n_layers of
+# them, in that order.
+fn kana_circuit_vqe_ansatz(out: *KanaCircuit, n_qubits, n_layers, params: *f64, count, err: *KanaError = 0): i64 {
+    var e = _kana_check_build(n_qubits, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    if (n_layers < 0 || n_layers > _KANA_USIZE_MAX / (2 * _KANA_BUILD_MAX)) {
+        return _kana_invalid(err, "VQE ansatz parameter count overflows");
+    }
+    var needed = n_qubits * 2 * n_layers;
+    if (count != needed) {
+        return _kana_invalid(err, "VQE ansatz needs {i} params ({i} qubits × 2 × {i} layers), got {i}", needed,
+          n_qubits,
+          n_layers, count);
+    }
+    var c: KanaCircuit;
+    kana_circuit_init(&c, n_qubits, out.gates.owner);
+    var at = 0;
+    while (at < needed && e == KANA_ERR_NONE) {
+        var q = 0;
+        while (q < n_qubits && e == KANA_ERR_NONE) {
+            e = kana_circuit_ry(&c, q, params[at], err);
+            if (e == KANA_ERR_NONE) { e = kana_circuit_rz(&c, q, params[at + 1], err); }
+            at = at + 2;
+            q = q + 1;
+        }
+        q = 0;
+        while (q < n_qubits - 1 && e == KANA_ERR_NONE) {
+            e = kana_circuit_cnot(&c, q, q + 1, err);
+            q = q + 1;
+        }
+    }
+    return _kana_circuit_take(out, &c, e);
+}
+
+# ── shortening ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` the circuit `c` with fewer gates. Of two gates in a row on the same targets in the same order, whose
+# product is the identity, neither is kept, whatever their names; and two on one qubit become one, named after both with
+# a `+`. A measurement stops either.
+fn kana_circuit_optimize(out: *KanaCircuit, c: *KanaCircuit, err: *KanaError = 0): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::circuit::optimize");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var next: KanaCircuit;
+    kana_circuit_init(&next, c.num_qubits, out.gates.owner);
+    var product: KanaOperator;
+    kana_operator_init(&product, out.gates.owner);
+    var e = KANA_ERR_NONE;
+    var k = 0;
+    while (k < c.gates.len && e == KANA_ERR_NONE) {
+        var g: *KanaGate = _kana_gate_at(c, k);
+        var merged = 0;
+        if (next.gates.len > 0) {
+            var last: *KanaGate = _kana_gate_at(&next, next.gates.len - 1);
+            if (g.op.dim > 0 && last.op.dim > 0 && _kana_same_targets(last, g) == 1) {
+                e = kana_operator_multiply(&product, _kana_gate_op(g), _kana_gate_op(last), err);
+                if (e == KANA_ERR_NONE && _kana_is_near_identity(&product) == 1) {
+                    kana_gate_drop(last);
+                    next.gates.len = next.gates.len - 1;
+                    merged = 1;
+                } elif (e == KANA_ERR_NONE && g.count == 1) {
+                    if ((_kana_gate_rename(last, "+", 1) | _kana_gate_rename(last, g.name.ptr, g.name.len))
+                      != KANA_ERR_NONE) {
+                        e = _kana_no_memory(err);
+                    }
+                    _kana_operator_take(_kana_gate_op(last), _kana_operator_buf(&product), 2);
+                    merged = 1;
+                }
+            }
+        }
+        if (merged == 0 && e == KANA_ERR_NONE) { e = _kana_circuit_add_copy(&next, g, err); }
+        k = k + 1;
+    }
+    kana_operator_drop(&product);
+    return _kana_circuit_take(out, &next, e);
+}
+
+# 1 when the two gates have the same targets in the same order.
+#must_use
+fn _kana_same_targets(a: *KanaGate, b: *KanaGate): i64 {
+    if (a.count != b.count) { return 0; }
+    return memeq(_kana_gate_targets(a), _kana_gate_targets(b), 8 * a.count);
+}
+
+# 1 when no entry of the operator is farther than the tolerance from the identity's.
+#must_use
+fn _kana_is_near_identity(op: *KanaOperator): i64 {
+    var m: *f64 = _kana_f64s(op.elements.ptr);
+    var k = 0;
+    while (k < op.elements.len) {
+        var re: f64 = m[2 * k];
+        if (k / op.dim == k % op.dim) { re = re - 1.0; }
+        if ((f64_abs(re) <= _KANA_SAME_TOLERANCE && f64_abs(m[2 * k + 1]) <= _KANA_SAME_TOLERANCE) == 0) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# ── running ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Runs the circuit on |0…0⟩ and makes `out` the state it ends in, its measurements being passed over. It must have 1 to
+# KANA_MAX_QUBITS qubits.
+fn kana_circuit_execute(out: *KanaStateVector, c: *KanaCircuit, err: *KanaError = 0): i64 {
+    return _kana_circuit_from_zero(out, 0, c, 0, 0, err);
+}
+
+# Runs the circuit on the state `s`, of as many qubits, and makes `out` the state it ends in, its measurements being
+# passed over.
+fn kana_circuit_execute_on(out: *KanaStateVector, c: *KanaCircuit, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    return _kana_circuit_run(out, 0, c, s, 0, 0, err);
+}
+
+# Runs the circuit on |0…0⟩ with its measurements. Each takes the next of the `n` random numbers at `rs`, f64s in [0,
+# 1). Makes `out` the state it ends in, and `results` what they found, KanaMeasurements in their order.
+fn kana_circuit_execute_with_measurement(out: *KanaStateVector, results: *KanaBuf, c: *KanaCircuit, rs: *f64, n,
+  err: *KanaError = 0): i64 {
+    return _kana_circuit_from_zero(out, results, c, rs, n, err);
+}
+
+# The same on the state `s`, of as many qubits as the circuit.
+fn kana_circuit_execute_on_with_measurement(out: *KanaStateVector, results: *KanaBuf, c: *KanaCircuit,
+  s: *KanaStateVector, rs: *f64, n, err: *KanaError = 0): i64 {
+    return _kana_circuit_run(out, results, c, s, rs, n, err);
+}
+
+# Runs the circuit on |0…0⟩, as _kana_circuit_run does.
+fn _kana_circuit_from_zero(out: *KanaStateVector, results: *KanaBuf, c: *KanaCircuit, rs: *f64, n,
+  err: *KanaError): i64 {
+    var zero: KanaStateVector;
+    kana_state_init(&zero, out.amps.owner);
+    var e = kana_state_zero(&zero, c.num_qubits, err);
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_steps(out, results, c, &zero, rs, n, err); }
+    kana_state_drop(&zero);
+    return e;
+}
+
+# Runs the circuit on a copy of `s`, as _kana_circuit_steps does.
+fn _kana_circuit_run(out: *KanaStateVector, results: *KanaBuf, c: *KanaCircuit, s: *KanaStateVector, rs: *f64, n,
+  err: *KanaError): i64 {
+    if (s.num_qubits != c.num_qubits || s.amps.len == 0) {
+        var dim = 0x7FFFFFFFFFFFFFFF;
+        if (c.num_qubits < 63) { dim = 1 << c.num_qubits; }
+        return _kana_dimension_mismatch(err, dim, s.amps.len);
+    }
+    var copy: KanaStateVector;
+    kana_state_init(&copy, out.amps.owner);
+    var e = kana_state_clone(&copy, s, err);
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_steps(out, results, c, &copy, rs, n, err); }
+    kana_state_drop(&copy);
+    return e;
+}
+
+# Takes the state `s` through the circuit's gates and gives it to `out`. With `results` not 0 its measurements are made,
+# and they go there; otherwise they are passed over.
+fn _kana_circuit_steps(out: *KanaStateVector, results: *KanaBuf, c: *KanaCircuit, s: *KanaStateVector, rs: *f64, n,
+  err: *KanaError): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::circuit::execute_on");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var found: KanaBuf;
+    kana_buf_init(&found, 0);
+    if (results != 0) { found.owner = results.owner; }
+    var e = KANA_ERR_NONE;
+    var gates = 0;
+    var k = 0;
+    while (k < c.gates.len && e == KANA_ERR_NONE) {
+        var g: *KanaGate = _kana_gate_at(c, k);
+        if (_kana_gate_measures(g) == 1) {
+            if (results != 0) { e = _kana_circuit_look(&found, s, g.targets[0], rs, n, err); }
+        } elif (g.op.dim == 0) {
+            e = _kana_invalid(err, "gate '{s}' has no operator (deserialized circuits cannot be executed directly)",
+              _kana_gate_text(g));
+        } else {
+            _kana_register_gate(s.amps.ptr, s.num_qubits, _kana_gate_targets(g), g.count, g.op.elements.ptr);
+            gates = gates + 1;
+            if (gates % _KANA_RENORMALIZE_EVERY == 0) { kana_state_renormalize(s); }
+        }
+        k = k + 1;
+    }
+    if (e != KANA_ERR_NONE) {
+        kana_buf_drop(&found);
+        return e;
+    }
+    if (results != 0) { _kana_buf_move(results, &found); }
+    return _kana_state_take(out, _kana_state_buf(s), s.num_qubits);
+}
+
+# Measures `qubit` of `s` with the next of the `n` random numbers at `rs`, and appends what it found to `found`.
+fn _kana_circuit_look(found: *KanaBuf, s: *KanaStateVector, qubit, rs: *f64, n, err: *KanaError): i64 {
+    if (found.len >= n) { return _kana_invalid(err, "not enough random values for measurements"); }
+    var m: KanaMeasurement;
+    var bit: i64[1];
+    var e = kana_state_measure_qubit(&bit, s, s, qubit, rs[found.len], err);
+    if (e != KANA_ERR_NONE) { return e; }
+    m.qubit = qubit;
+    m.bit = bit[0];
+    if (_kana_buf_append(found, &m, 1, sizeof(KanaMeasurement)) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return KANA_ERR_NONE;
+}
+
+# Applies a gate to a register: on threads when the program defines KANA_PARALLEL and the register is large.
+fn _kana_register_gate(amps: *f64, n, targets: *i64, k, m: *f64): i64 {
+    #ifdef KANA_PARALLEL
+    if (n >= _KANA_PARALLEL_QUBITS) { return _kana_apply_gate_on_threads(amps, n, targets, k, m); }
+    #endif
+    return _kana_apply_gate(amps, n, targets, k, m);
+}
+
+# ── OpenQASM 2.0 ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the circuit to `out` as a program in OpenQASM 2.0 with the gates of qelib1.inc. Returns KANA_ERR_NONE, or
+# KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+#
+# Gates are written by their matrices, not their names. One on one qubit is a named gate, a rotation, a u1, or a u3,
+# whose phase no measurement sees. One on two is a cx, cz or swap, or for any controlled gate a cu1, or a cu3 and the
+# u1 on the control that its phase comes to. One on three is a ccx or a cswap. Anything else is a `// unsupported`
+# comment, as is a gate read from JSON whose name does not say its matrix.
+fn kana_circuit_to_qasm(c: *KanaCircuit, out: *KanaBuf, err: *KanaError = 0): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::circuit::to_qasm");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var before = out.len;
+    var e = _kana_buf_cstr(out, "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n");
+    e = e | _kana_line(out, "qreg q[{i}];\n", c.num_qubits, 0, 0, 0);
+    var measured = 0;
+    var k = 0;
+    while (k < c.gates.len) {
+        measured = measured + _kana_gate_measures(_kana_gate_at(c, k));
+        k = k + 1;
+    }
+    if (measured > 0) { e = e | _kana_line(out, "creg c[{i}];\n", measured, 0, 0, 0); }
+    measured = 0;
+    k = 0;
+    while (k < c.gates.len && e == KANA_ERR_NONE) {
+        var g: *KanaGate = _kana_gate_at(c, k);
+        if (_kana_gate_measures(g) == 1) {
+            e = _kana_line(out, "measure q[{i}] -> c[{i}];\n", g.targets[0], measured, 0, 0);
+            measured = measured + 1;
+        } else {
+            var at = out.len;
+            e = _kana_qasm_gate(out, g);
+            if (e == KANA_ERR_NONE && out.len == at) { e = _kana_qasm_unsupported(out, g); }
+        }
+        k = k + 1;
+    }
+    if (e == KANA_ERR_NONE) { return e; }
+    out.len = before;
+    return _kana_no_memory(err);
+}
+
+# Appends `text` with its placeholders replaced by a, b, c and d.
+#must_use
+fn _kana_line(out: *KanaBuf, text: cstring, a, b, c, d): i64 {
+    var words: i64[4];
+    words[0] = a;
+    words[1] = b;
+    words[2] = c;
+    words[3] = d;
+    return _kana_buf_format(out, text, &words, 4);
+}
+
+# Appends the comment that stands for a gate OpenQASM has not. A control character in the name, which a JSON document
+# may hold, is written as `?`: a line break would let it end the comment and write statements of its own.
+fn _kana_qasm_unsupported(out: *KanaBuf, g: *KanaGate): i64 {
+    var e = _kana_buf_cstr(out, "// unsupported: ");
+    var at = out.len;
+    e = e | _kana_buf_append(out, g.name.ptr, g.name.len, 1);
+    while (at < out.len) {
+        var b = load8(out.ptr + at);
+        if (b < 32 || b == 127) { store8(out.ptr + at, 63); }
+        at = at + 1;
+    }
+    e = e | _kana_buf_cstr(out, " ") | _kana_qasm_targets(out, g) | _kana_buf_cstr(out, "\n");
+    #ifdef KANA_LOGGING
+    _kana_event(SK_WARN, "gate has no OpenQASM 2.0 equivalent gate={s}", _kana_gate_text(g), 0);
+    #endif
+    return e;
+}
+
+# Appends the gate's targets, `q[0], q[1]`.
+#must_use
+fn _kana_qasm_targets(out: *KanaBuf, g: *KanaGate): i64 {
+    var e = KANA_ERR_NONE;
+    var k = 0;
+    while (k < g.count) {
+        if (k > 0) { e = e | _kana_buf_cstr(out, ", "); }
+        e = e | _kana_line(out, "q[{i}]", g.targets[k], 0, 0, 0);
+        k = k + 1;
+    }
+    return e;
+}
+
+# Appends the statements for a gate, or nothing when OpenQASM has none for it.
+fn _kana_qasm_gate(out: *KanaBuf, g: *KanaGate): i64 {
+    if (g.op.dim == 0) { return _kana_qasm_by_name(out, g); }
+    var m: *f64 = _kana_f64s(g.op.elements.ptr);
+    if (g.count == 1) { return _kana_qasm_single(out, g.targets[0], m); }
+    if (g.count == 2) { return _kana_qasm_double(out, g.targets[0], g.targets[1], m); }
+    var kind = _KANA_GATE_TOFFOLI;
+    while (kind <= _KANA_GATE_FREDKIN) {
+        var is = _kana_is_fixed(m, kind);
+        if (is < 0) { return KANA_ERR_OUT_OF_MEMORY; }
+        if (is == 1) { return _kana_qasm_fixed(out, g, kind); }
+        kind = kind + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# Appends a fixed gate on the targets of `g`.
+fn _kana_qasm_fixed(out: *KanaBuf, g: *KanaGate, kind): i64 {
+    return _kana_buf_cstr(out, _kana_fixed_qasm(kind)) | _kana_buf_cstr(out, " ") | _kana_qasm_targets(out, g)
+    | _kana_buf_cstr(out, ";\n");
+}
+
+# Appends a gate read from JSON when its name is a fixed gate's.
+fn _kana_qasm_by_name(out: *KanaBuf, g: *KanaGate): i64 {
+    var kind = 0;
+    while (kind < _KANA_GATE_COUNT) {
+        if (g.count == _kana_fixed_qubits(kind) && _kana_gate_is(g, _kana_fixed_name(kind)) == 1) {
+            return _kana_qasm_fixed(out, g, kind);
+        }
+        kind = kind + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# 1 when the `count` f64s at `a` and `b` are all within the tolerance of each other.
+#must_use
+fn _kana_matches(a: *f64, b: *f64, count): i64 {
+    var k = 0;
+    while (k < count) {
+        if ((f64_abs(a[k] - b[k]) <= _KANA_QASM_TOLERANCE) == 0) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# 1 when the matrix `m` is the fixed gate `kind`'s, 0 when it is not, and -1 when there is no memory to tell.
+#must_use
+fn _kana_is_fixed(m: *f64, kind): i64 {
+    var op: KanaOperator;
+    kana_operator_init(&op, 0);
+    if (_kana_fixed_operator(&op, kind, 0) != KANA_ERR_NONE) { return -1; }
+    var is = _kana_matches(m, op.elements.ptr, 2 * op.elements.len);
+    kana_operator_drop(&op);
+    return is;
+}
+
+# 1 when the 2 × 2 matrix `m` is the one with the diagonal (ar + i ai, dr + i di) and the rest (br + i bi, cr + i ci).
+#must_use
+fn _kana_is_2x2(m: *f64, ar: f64, ai: f64, br: f64, bi: f64, cr: f64, ci: f64, dr: f64, di: f64): i64 {
+    var w: f64[8];
+    w[0] = ar;
+    w[1] = ai;
+    w[2] = br;
+    w[3] = bi;
+    w[4] = cr;
+    w[5] = ci;
+    w[6] = dr;
+    w[7] = di;
+    return _kana_matches(m, &w, 8);
+}
+
+# The qelib1.inc name of the one-qubit matrix `m`, or 0 when it has none but by its angles.
+#must_use
+fn _kana_qasm_named(m: *f64): i64 {
+    var s: f64 = _KANA_FRAC_1_SQRT_2;
+    if (_kana_is_2x2(m, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0) == 1) { return "id"; }
+    if (_kana_is_2x2(m, s, 0.0, s, 0.0, s, 0.0, -s, 0.0) == 1) { return "h"; }
+    if (_kana_is_2x2(m, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0) == 1) { return "x"; }
+    if (_kana_is_2x2(m, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0) == 1) { return "y"; }
+    if (_kana_is_2x2(m, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0) == 1) { return "z"; }
+    if (_kana_is_2x2(m, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == 1) { return "s"; }
+    if (_kana_is_2x2(m, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0) == 1) { return "sdg"; }
+    if (_kana_is_2x2(m, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, s, s) == 1) { return "t"; }
+    if (_kana_is_2x2(m, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, s, -s) == 1) { return "tdg"; }
+    return 0;
+}
+
+# Appends the one-qubit gate with the matrix `m`: by its name, else as a rotation around an axis when the matrix made
+# again from the angle is the same, else as a u3. Nothing for a matrix that is not unitary.
+fn _kana_qasm_single(out: *KanaBuf, t, m: *f64): i64 {
+    var name = _kana_qasm_named(m);
+    if (name != 0) { return _kana_line(out, "{s} q[{i}];\n", name, t, 0, 0); }
+    var half: f64 = _kana_atan2(-m[3], m[0]);
+    var s, c = _kana_sin_cos(half);
+    if (_kana_is_2x2(m, c, 0.0, 0.0, -s, 0.0, -s, c, 0.0) == 1) { return _kana_qasm_turn(out, "rx", 2.0 * half, t); }
+    half = _kana_atan2(m[4], m[0]);
+    var sy, cy = _kana_sin_cos(half);
+    if (_kana_is_2x2(m, cy, 0.0, -sy, 0.0, sy, 0.0, cy, 0.0) == 1) { return _kana_qasm_turn(out, "ry", 2.0 * half, t); }
+    half = _kana_atan2(m[7], m[6]);
+    var sz, cz = _kana_sin_cos(half);
+    if (_kana_is_2x2(m, cz, -sz, 0.0, 0.0, 0.0, 0.0, cz, sz) == 1) { return _kana_qasm_turn(out, "rz", 2.0 * half, t); }
+    if (_kana_is_2x2(m, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, cz, sz) == 1) { return _kana_qasm_turn(out, "u1", half, t); }
+    var a: KanaZyz;
+    if ((_kana_unitarity_deviation(m, 2) <= _KANA_UNITARY_TOLERANCE) == 0) { return KANA_ERR_NONE; }
+    _kana_zyz(&a, m);
+    return _kana_line(out, "u3({},{},{}) q[{i}];\n", a.gamma, a.beta, a.delta, t);
+}
+
+# Appends `<name>(<angle>) q[<t>];`.
+fn _kana_qasm_turn(out: *KanaBuf, name: cstring, angle: f64, t): i64 {
+    return _kana_line(out, "{s}({}) q[{i}];\n", name, angle, t, 0);
+}
+
+# Appends the two-qubit gate on a and b with the matrix `m`.
+fn _kana_qasm_double(out: *KanaBuf, a, b, m: *f64): i64 {
+    var is = _kana_is_fixed(m, _KANA_GATE_SWAP);
+    if (is < 0) { return KANA_ERR_OUT_OF_MEMORY; }
+    if (is == 1) { return _kana_line(out, "swap q[{i}], q[{i}];\n", a, b, 0, 0); }
+    var u: f64[8];
+    if (_kana_controlled_block(&u, m) == 1) { return _kana_qasm_controlled(out, a, b, &u); }
+    var turned: f64[32];                         # the gate with its qubits the other way round
+    var k = 0;
+    while (k < 16) {
+        var row = k / 4;
+        var col = k & 3;
+        var from = 4 * (((row & 1) << 1) | (row >> 1)) + (((col & 1) << 1) | (col >> 1));
+        turned[2 * k] = m[2 * from];
+        turned[2 * k + 1] = m[2 * from + 1];
+        k = k + 1;
+    }
+    if (_kana_controlled_block(&u, &turned) == 1) { return _kana_qasm_controlled(out, b, a, &u); }
+    return KANA_ERR_NONE;
+}
+
+# Puts U at `u` and returns 1 when the 4 × 4 matrix `m` is |0⟩⟨0| ⊗ I + |1⟩⟨1| ⊗ U; otherwise returns 0.
+fn _kana_controlled_block(u: *f64, m: *f64): i64 {
+    memcpy(u, m + 20, 32);
+    memcpy(u + 4, m + 28, 32);
+    var want: f64[32];
+    _kana_set_identity(&want, 4);
+    memcpy(&want + 160, u, 32);
+    memcpy(&want + 224, u + 4, 32);
+    return _kana_matches(m, &want, 32);
+}
+
+# Appends the controlled gate with the 2 × 2 matrix `u`. cu3 makes U without the phase ψ = α − (β + δ)/2 that u3 leaves
+# out, and under a control that phase can be seen: a u1 on the control puts it back.
+fn _kana_qasm_controlled(out: *KanaBuf, c, t, u: *f64): i64 {
+    if (_kana_is_2x2(u, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0) == 1) {
+        return _kana_line(out, "cx q[{i}], q[{i}];\n", c, t, 0, 0);
+    }
+    if (_kana_is_2x2(u, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0) == 1) {
+        return _kana_line(out, "cz q[{i}], q[{i}];\n", c, t, 0, 0);
+    }
+    var phi: f64 = _kana_atan2(u[7], u[6]);
+    var s, co = _kana_sin_cos(phi);
+    if (_kana_is_2x2(u, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, co, s) == 1) {
+        return _kana_line(out, "cu1({}) q[{i}], q[{i}];\n", phi, c, t, 0);
+    }
+    if ((_kana_unitarity_deviation(u, 2) <= _KANA_UNITARY_TOLERANCE) == 0) { return KANA_ERR_NONE; }
+    var a: KanaZyz;
+    _kana_zyz(&a, u);
+    var e = _kana_line(out, "cu3({},{},{})", a.gamma, a.beta, a.delta, 0);
+    e = e | _kana_line(out, " q[{i}], q[{i}];\n", c, t, 0, 0);
+    var psi: f64 = a.global_phase - (a.beta + a.delta) / 2.0;
+    psi = psi - _KANA_TAU * _kana_round(psi / _KANA_TAU);                # to (−π, π]
+    if (psi <= -_KANA_PI) { psi = psi + _KANA_TAU; }
+    if (f64_abs(psi) > _KANA_QASM_TOLERANCE) { e = e | _kana_qasm_turn(out, "u1", psi, c); }
+    return e;
+}
+
+# ── the diagram ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends a diagram of the circuit to `out`, a line for each qubit and a column for each gate:
+#
+#     q0: ──H──●──M──
+#     q1: ─────X─────
+#
+# Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+fn kana_circuit_display(c: *KanaCircuit, out: *KanaBuf): i64 {
+    var before = out.len;
+    var e = KANA_ERR_NONE;
+    var widest = _kana_digits(c.num_qubits - 1);
+    var q = 0;
+    while (q < c.num_qubits && e == KANA_ERR_NONE) {
+        if (c.gates.len == 0) {
+            e = _kana_line(out, "q{i}: ─\n", q, 0, 0, 0);
+        } else {
+            e = _kana_repeat(out, " ", widest - _kana_digits(q)) | _kana_line(out, "q{i}: ─", q, 0, 0, 0);
+            var k = 0;
+            while (k < c.gates.len) {
+                e = e | _kana_diagram_cell(out, _kana_gate_at(c, k), q);
+                k = k + 1;
+            }
+            if (q < c.num_qubits - 1) { e = e | _kana_buf_cstr(out, "\n"); }
+        }
+        q = q + 1;
+    }
+    if (e == KANA_ERR_NONE) { return e; }
+    out.len = before;
+    return KANA_ERR_OUT_OF_MEMORY;
+}
+
+# How many decimal digits n ≥ 0 has.
+#must_use
+#pure
+fn _kana_digits(n): i64 {
+    var digits = 1;
+    while (n >= 10) {
+        n = n / 10;
+        digits = digits + 1;
+    }
+    return digits;
+}
+
+# Appends the C string `s` `n` times.
+#must_use
+fn _kana_repeat(out: *KanaBuf, s: cstring, n): i64 {
+    var e = KANA_ERR_NONE;
+    while (n > 0) {
+        e = e | _kana_buf_cstr(out, s);
+        n = n - 1;
+    }
+    return e;
+}
+
+# How many characters the UTF-8 C string `s` has.
+#must_use
+fn _kana_characters(s: cstring): i64 {
+    var n = 0;
+    var p = s;
+    while (load8(p) != 0) {
+        if ((load8(p) & 0xC0) != 0x80) { n = n + 1; }
+        p = p + 1;
+    }
+    return n;
+}
+
+# What stands on qubit q's line in the column of the gate `g`.
+#must_use
+fn _kana_diagram_label(g: *KanaGate, q): cstring {
+    var at = -1;
+    var low = q;
+    var high = q;
+    var k = 0;
+    while (k < g.count) {
+        var t = g.targets[k];
+        if (t == q) { at = k; }
+        if (t < low) { low = t; }
+        if (t > high) { high = t; }
+        k = k + 1;
+    }
+    if (at < 0) {
+        if (low < q && high > q) { return "│─"; }
+        return "──";
+    }
+    if (_kana_gate_measures(g) == 1) { return "M─"; }
+    if (_kana_gate_is(g, "CNOT") == 1 || _kana_gate_is(g, "Toffoli") == 1) {
+        if (g.count > 1 && at == g.count - 1) { return "X─"; }
+        if (g.count > 1) { return "●─"; }
+    }
+    if (g.count == 2) {
+        if (_kana_gate_is(g, "CZ") == 1) { return "●─"; }
+        if (_kana_gate_is(g, "SWAP") == 1) { return "×─"; }
+        if (_kana_gate_is(g, "CU") == 1 && at == 0) { return "●─"; }
+        if (_kana_gate_is(g, "CU") == 1) { return "U─"; }
+    }
+    if (g.count == 3 && _kana_gate_is(g, "Fredkin") == 1) {
+        if (at == 0) { return "●─"; }
+        return "×─";
+    }
+    return _kana_gate_text(g);
+}
+
+# Appends qubit q's label in the gate's column, filled up to the column's widest, and the line that leads on.
+#must_use
+fn _kana_diagram_cell(out: *KanaBuf, g: *KanaGate, q): i64 {
+    var width = 2;
+    var k = 0;
+    while (k < g.count) {
+        var n = _kana_characters(_kana_diagram_label(g, g.targets[k]));
+        if (n > width) { width = n; }
+        k = k + 1;
+    }
+    var label = _kana_diagram_label(g, q);
+    return _kana_buf_cstr(out, label) | _kana_repeat(out, "─", width - _kana_characters(label) + 1);
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the gate as JSON to `out`, without its operator. Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out`
+# as it was.
+fn kana_gate_to_json(g: *KanaGate, out: *KanaBuf): i64 {
+    var before = out.len;
+    var e = _kana_buf_cstr(out, "{") | _kana_json_put_key(out, "name") | _kana_json_put_text(out, g.name.ptr,
+      g.name.len);
+    e = e | _kana_json_put_key(out, "targets") | _kana_json_put_int_array(out, _kana_gate_targets(g), g.count);
+    e = e | _kana_buf_cstr(out, "}");
+    if (e == KANA_ERR_NONE) { return e; }
+    out.len = before;
+    return KANA_ERR_OUT_OF_MEMORY;
+}
+
+# Fills `out`, a new gate, from the node `v`. Of more than three targets `count` is the number, and the first three are
+# kept.
+fn _kana_json_gate(r: *KanaJson, v, out: *KanaGate): i64 {
+    v = _kana_json_struct(r, v, 2);
+    var name = _kana_json_text(r, _kana_json_field(r, v, 0, "name"));
+    if (name != 0 && _kana_gate_rename(out, str_data(name), str_len(name)) != KANA_ERR_NONE) { _kana_json_no_room(r); }
+    var list = _kana_json_array(r, _kana_json_field(r, v, 1, "targets"), -1);
+    memset(_kana_gate_targets(out), 0, 24);
+    out.count = bayan_json_v_arr_len(list);
+    var k = 0;
+    while (k < out.count && r.code == KANA_ERR_NONE) {
+        var t = _kana_json_int(r, bayan_json_v_arr_get(list, k), 0, _KANA_USIZE_MAX);
+        if (k < 3) { out.targets[k] = t; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as the JSON of a gate into `out`, with no operator. It has at most three targets.
+fn kana_gate_from_json(out: *KanaGate, p, n, err: *KanaError = 0): i64 {
+    var r: KanaJson;
+    var read: KanaGate;
+    kana_gate_init(&read, out.name.owner);
+    _kana_json_gate(&r, _kana_json_open(&r, p, n, err), &read);
+    var e = _kana_json_close(&r);
+    if (e == KANA_ERR_NONE && read.count > 3) {
+        _kana_invalid(err, "gate '{s}' has {i} targets", _kana_gate_text(&read), read.count);
+        e = _kana_json_invalid(err);
+    }
+    if (e != KANA_ERR_NONE) {
+        kana_gate_drop(&read);
+        return e;
+    }
+    kana_gate_drop(out);
+    memcpy(out, &read, sizeof(KanaGate));
+    return e;
+}
+
+# Appends the circuit as JSON to `out`, without its operators. Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with
+# `out` as it was.
+fn kana_circuit_to_json(c: *KanaCircuit, out: *KanaBuf): i64 {
+    var before = out.len;
+    var e = _kana_buf_cstr(out, "{") | _kana_json_put_key(out, "num_qubits") | _kana_buf_int(out, c.num_qubits);
+    e = e | _kana_json_put_key(out, "gates");
+    e = e | _kana_json_put_list(out, _kana_circuit_gates(c), &kana_gate_to_json, sizeof(KanaGate));
+    e = e | _kana_buf_cstr(out, "}");
+    if (e == KANA_ERR_NONE) { return e; }
+    out.len = before;
+    return KANA_ERR_OUT_OF_MEMORY;
+}
+
+# Reads the `n` bytes at `p` as the JSON of a circuit into `out`. Every gate must have one to three targets, a
+# measurement one, each a different qubit of the circuit. The gates have no operators, so it can be shown, written as
+# OpenQASM and written again, and not run.
+fn kana_circuit_from_json(out: *KanaCircuit, p, n, err: *KanaError = 0): i64 {
+    var r: KanaJson;
+    var next: KanaCircuit;
+    kana_circuit_init(&next, 0, out.gates.owner);
+    var v = _kana_json_struct(&r, _kana_json_open(&r, p, n, err), 2);
+    next.num_qubits = _kana_json_int(&r, _kana_json_field(&r, v, 0, "num_qubits"), 0, _KANA_USIZE_MAX);
+    var list = _kana_json_array(&r, _kana_json_field(&r, v, 1, "gates"), -1);
+    var e = KANA_ERR_NONE;
+    var k = 0;
+    while (k < bayan_json_v_arr_len(list) && r.code == KANA_ERR_NONE && e == KANA_ERR_NONE) {
+        var g: KanaGate;
+        kana_gate_init(&g, out.gates.owner);
+        _kana_json_gate(&r, bayan_json_v_arr_get(list, k), &g);
+        if (r.code == KANA_ERR_NONE) {
+            if (g.count == 0 || g.count > 3 || (g.count != 1 && _kana_gate_measures(&g) == 1)) {
+                e = _kana_invalid(err, "gate '{s}' has {i} targets", _kana_gate_text(&g), g.count);
+            } else {
+                e = _kana_check_targets(next.num_qubits, _kana_gate_targets(&g), g.count, err);
+            }
+            if (e != KANA_ERR_NONE) { e = _kana_json_invalid(err); }
+        }
+        if (r.code == KANA_ERR_NONE && e == KANA_ERR_NONE) {
+            e = _kana_circuit_put(&next, &g, err);
+        } else {
+            kana_gate_drop(&g);
+        }
+        k = k + 1;
+    }
+    var closed = _kana_json_close(&r);
+    if (e == KANA_ERR_NONE) { e = closed; }
+    return _kana_circuit_take(out, &next, e);
+}

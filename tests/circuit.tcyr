@@ -1,0 +1,786 @@
+# circuit.tcyr — 1.1.1's tests of circuit.rs: gates, algorithms, the optimizer, running, OpenQASM and the diagram.
+
+include "tests/library.cyr"
+
+const R = 0.7071067811865476;        # 1/√2
+const PI = 3.141592653589793;
+
+# Runs `c` on |0…0⟩ and asserts that it ends in the basis state i, with the amplitude `sign`.
+fn ends_in(c: *KanaCircuit, i, sign: f64, name): i64 {
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(kana_circuit_execute(&s, c), name);
+    assert_amplitude(&s, i, sign, 0.0, 0.0000000000000003, name);
+    return kana_state_drop(&s);
+}
+
+# Runs `c` on |0…0⟩ and asserts that it is at i half the time and at j the other half.
+fn halves(c: *KanaCircuit, i, j, name): i64 {
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    ok(kana_circuit_execute(&s, c), name);
+    assert_chance(&s, i, 0.5, 0.0000000000000004, name);
+    assert_chance(&s, j, 0.5, 0.0000000000000004, name);
+    return kana_state_drop(&s);
+}
+
+# Makes `c` empty again, on n qubits.
+fn fresh(c: *KanaCircuit, n): i64 {
+    kana_circuit_drop(c);
+    c.num_qubits = n;
+    return 0;
+}
+
+# What each gate does, by its targets.
+# rust src/circuit.rs: test_new_circuit, test_hadamard_circuit, test_x_gate_circuit, test_double_x_identity
+# rust src/circuit.rs: test_multi_qubit_circuit, test_gate_count, test_cnot_bell_state, test_cnot_reversed_targets
+# rust src/circuit.rs: test_cnot_non_adjacent_qubits, test_swap_circuit, test_cz_circuit, test_toffoli_circuit
+# rust src/circuit.rs: test_toffoli_no_flip_circuit, test_fredkin_circuit, test_controlled_u_circuit
+fn gates() {
+    test_group("gates in a circuit");
+    var c: KanaCircuit;
+    ok(kana_circuit_init(&c, 3), "a circuit on three qubits");
+    assert(kana_circuit_num_qubits(&c) == 3 && kana_circuit_num_gates(&c) == 0, "with no gate");
+    fresh(&c, 1);
+    ok(kana_circuit_hadamard(&c, 0), "H");
+    halves(&c, 0, 1, "|+⟩");
+    fresh(&c, 1);
+    ok(kana_circuit_pauli_x(&c, 0), "X");
+    ends_in(&c, 1, 1.0, "|1⟩");
+    ok(kana_circuit_pauli_x(&c, 0), "X again");
+    ends_in(&c, 0, 1.0, "|0⟩");
+    fresh(&c, 2);
+    ok(kana_circuit_hadamard(&c, 0), "H(0)");
+    halves(&c, 0, 2, "|00⟩ and |10⟩");
+    ok(kana_circuit_cnot(&c, 0, 1), "CNOT(0, 1)");
+    halves(&c, 0, 3, "|00⟩ and |11⟩");
+    assert_eq(kana_circuit_num_gates(&c), 2, "two gates");
+    fresh(&c, 2);
+    kana_circuit_pauli_x(&c, 1);
+    ok(kana_circuit_cnot(&c, 1, 0), "CNOT(1, 0)");
+    ends_in(&c, 3, 1.0, "|01⟩ → |11⟩");
+    fresh(&c, 3);
+    kana_circuit_hadamard(&c, 0);
+    ok(kana_circuit_cnot(&c, 0, 2), "CNOT(0, 2)");
+    halves(&c, 0, 5, "|000⟩ and |101⟩");
+    fresh(&c, 2);
+    kana_circuit_pauli_x(&c, 1);
+    ok(kana_circuit_swap(&c, 0, 1), "SWAP");
+    ends_in(&c, 2, 1.0, "|01⟩ → |10⟩");
+    fresh(&c, 2);
+    kana_circuit_pauli_x(&c, 0);
+    kana_circuit_pauli_x(&c, 1);
+    ok(kana_circuit_cz(&c, 0, 1), "CZ");
+    ends_in(&c, 3, -1.0, "|11⟩ → -|11⟩");
+    fresh(&c, 3);
+    kana_circuit_pauli_x(&c, 0);
+    ok(kana_circuit_toffoli(&c, 0, 1, 2), "Toffoli");
+    ends_in(&c, 4, 1.0, "|100⟩ stays");
+    kana_circuit_pauli_x(&c, 1);
+    kana_circuit_toffoli(&c, 0, 1, 2);
+    ends_in(&c, 7, 1.0, "|110⟩ → |111⟩");
+    fresh(&c, 3);
+    kana_circuit_pauli_x(&c, 0);
+    kana_circuit_pauli_x(&c, 2);
+    ok(kana_circuit_fredkin(&c, 0, 1, 2), "Fredkin");
+    ends_in(&c, 6, 1.0, "|101⟩ → |110⟩");
+    fresh(&c, 1);
+    kana_circuit_pauli_x(&c, 0);
+    ok(kana_circuit_phase_s(&c, 0), "S");
+    ok(kana_circuit_phase_s(&c, 0), "S");
+    ends_in(&c, 1, -1.0, "S² = Z");
+    ok(kana_circuit_phase_t(&c, 0), "T");
+    ok(kana_circuit_phase_t(&c, 0), "T");
+    ok(kana_circuit_phase_s(&c, 0), "S");
+    ends_in(&c, 1, 1.0, "T² S = Z");
+    ok(kana_circuit_pauli_y(&c, 0), "Y");
+    ok(kana_circuit_pauli_z(&c, 0), "Z");
+    ok(kana_circuit_pauli_y(&c, 0), "Y");
+    ends_in(&c, 1, 1.0, "Y Z Y|1⟩ = |1⟩");
+    var h: KanaOperator;
+    kana_operator_init(&h);
+    kana_operator_hadamard(&h);
+    fresh(&c, 2);
+    kana_circuit_pauli_x(&c, 0);
+    ok(kana_circuit_controlled_u(&c, 0, 1, &h), "a controlled H");
+    halves(&c, 2, 3, "|1⟩|+⟩");
+    kana_operator_drop(&h);
+    kana_circuit_drop(&c);
+    refused(kana_circuit_init(&c, -1), KANA_ERR_INVALID_PARAMETER, "fewer qubits than none");
+    assert_eq(kana_circuit_num_qubits(&c), 0, "... is none");
+    return 0;
+}
+
+# What cannot be added.
+# rust src/circuit.rs: test_invalid_qubit_index, test_two_qubit_gate_same_target_rejected
+# rust src/circuit.rs: test_two_qubit_gate_oob_rejected, test_three_qubit_gate_validation, test_add_gate_validation
+fn checked() {
+    test_group("what is refused");
+    var c: KanaCircuit;
+    var x: KanaOperator;
+    var cx: KanaOperator;
+    var err: KanaError;
+    kana_circuit_init(&c, 2);
+    kana_operator_init(&x);
+    kana_operator_init(&cx);
+    kana_error_init(&err);
+    kana_operator_pauli_x(&x);
+    kana_operator_cnot(&cx);
+    refused(kana_circuit_hadamard(&c, 5), KANA_ERR_INVALID_QUBIT_INDEX, "a qubit it has not");
+    refused(kana_circuit_hadamard(&c, -1), KANA_ERR_INVALID_QUBIT_INDEX, "... below 0");
+    refused(kana_circuit_rx(&c, 2, 0.1), KANA_ERR_INVALID_QUBIT_INDEX, "a rotation of one");
+    refused(kana_circuit_measure(&c, 2), KANA_ERR_INVALID_QUBIT_INDEX, "a measurement of one");
+    refused(kana_circuit_cnot(&c, 0, 5), KANA_ERR_INVALID_QUBIT_INDEX, "a target it has not");
+    refused(kana_circuit_cnot(&c, 0, 0, &err), KANA_ERR_INVALID_PARAMETER, "a target that is the control");
+    assert_streq(text_of(&err), "invalid parameter: 2-qubit gate targets must be distinct", "... says so");
+    refused(kana_circuit_add_gate(&c, "M", 0, &x, &err), KANA_ERR_INVALID_PARAMETER, "a gate called M");
+    assert_streq(text_of(&err), "invalid parameter: gate name \"M\" is reserved for measurement", "... says so");
+    refused(kana_circuit_add_gate(&c, "U", 0, &cx), KANA_ERR_DIMENSION_MISMATCH, "a 4 × 4 on one qubit");
+    refused(kana_circuit_add_two_qubit_gate(&c, "U", 0, 1, &x), KANA_ERR_DIMENSION_MISMATCH, "a 2 × 2 on two");
+    refused(kana_circuit_add_two_qubit_gate(&c, "M", 0, 1, &cx), KANA_ERR_INVALID_PARAMETER, "M on two");
+    refused(kana_circuit_controlled_u(&c, 0, 1, &cx), KANA_ERR_DIMENSION_MISMATCH, "a controlled CNOT");
+    assert_eq(kana_circuit_num_gates(&c), 0, "and none was added");
+    fresh(&c, 3);
+    refused(kana_circuit_toffoli(&c, 0, 0, 1), KANA_ERR_INVALID_PARAMETER, "one control twice");
+    refused(kana_circuit_toffoli(&c, 0, 1, 5), KANA_ERR_INVALID_QUBIT_INDEX, "a target it has not");
+    refused(kana_circuit_add_three_qubit_gate(&c, "U", 0, 1, 2, &cx), KANA_ERR_DIMENSION_MISMATCH, "a 4 × 4 on three");
+    kana_error_drop(&err);
+    kana_operator_drop(&x);
+    kana_operator_drop(&cx);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# The first result in `b`.
+fn first_found(b: *KanaBuf): *KanaMeasurement {
+    return b.ptr;
+}
+
+# Runs with measurements, and what cannot be run.
+# rust src/circuit.rs: test_circuit_measurement, test_circuit_measurement_insufficient_random
+# rust src/circuit.rs: test_execute_rejects_invalid_qubit_counts, test_measurement_marker_skipped_by_execute
+fn runs() {
+    test_group("running");
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    var b: KanaBuf;
+    var err: KanaError;
+    kana_circuit_init(&c, 2);
+    kana_state_init(&s);
+    kana_buf_init(&b);
+    kana_error_init(&err);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_cnot(&c, 0, 1);
+    ok(kana_circuit_measure(&c, 0), "M(0)");
+    ok(kana_circuit_measure(&c, 1), "M(1)");
+    var rs: f64[3];
+    rs[0] = 0.9;
+    rs[1] = 0.5;
+    ok(kana_circuit_execute_with_measurement(&s, &b, &c, &rs, 2), "a Bell pair");
+    var m: *KanaMeasurement = first_found(&b);
+    assert(b.len == 2 && m.qubit == 0 && m.bit == 1, "the first is 1");
+    m = m + 1;
+    assert(m.qubit == 1 && m.bit == 1, "... and so the second");
+    assert_chance(&s, 3, 1.0, 0.0000000000000004, "and it stays |11⟩");
+    ok(kana_circuit_execute(&s, &c), "run without them");
+    assert_chance(&s, 0, 0.5, 0.0000000000000004, "it is a Bell pair still");
+    refused(kana_circuit_execute_with_measurement(&s, &b, &c, &rs, 1, &err), KANA_ERR_INVALID_PARAMETER, "one number");
+    assert_streq(text_of(&err), "invalid parameter: not enough random values for measurements", "... is not enough");
+    assert_eq(b.len, 2, "and the results are as they were");
+    rs[1] = 1.0;
+    refused(kana_circuit_execute_with_measurement(&s, &b, &c, &rs, 2), KANA_ERR_INVALID_PARAMETER, "1 is no r");
+    ok(kana_circuit_execute_on(&s, &c, &s), "on a state, in place");
+    assert_chance(&s, 0, 0.25, 0.0000000000000004, "H and CNOT on the pair");
+    ok(kana_state_zero(&s, 3), "three qubits");
+    refused(kana_circuit_execute_on(&s, &c, &s, &err), KANA_ERR_DIMENSION_MISMATCH, "for a circuit on two");
+    assert(err.expected == 4 && err.got == 8, "... 4 and 8");
+    fresh(&c, 0);
+    refused(kana_circuit_execute(&s, &c), KANA_ERR_INVALID_PARAMETER, "no qubit");
+    refused(kana_circuit_execute_with_measurement(&s, &b, &c, &rs, 0), KANA_ERR_INVALID_PARAMETER,
+      "... with measurements");
+    fresh(&c, 29);
+    refused(kana_circuit_execute(&s, &c), KANA_ERR_INVALID_PARAMETER, "29 qubits");
+    # A thousand gates drift by no more than their renormalizing allows.
+    fresh(&c, 2);
+    var k = 0;
+    while (k < 1000) {
+        kana_circuit_rx(&c, k & 1, 0.1 * f64_from(k));
+        k = k + 1;
+    }
+    ok(kana_circuit_execute(&s, &c), "1,000 gates");
+    assert_near(kana_state_norm(&s), 1.0, 0.0000000000000003, "of norm 1");
+    kana_error_drop(&err);
+    kana_buf_drop(&b);
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# The oracle of f(x) = x₀ for Deutsch and Jozsa, and for Grover the sign of the state whose bits `ctx` holds, high
+# first.
+fn first_bit(ctx, call: *KanaOracleCall): i64 {
+    return kana_circuit_cnot(call.circuit, load64(call.qubits), call.output);
+}
+
+# The oracle that changes the sign of |11⟩.
+fn both_ones(ctx, call: *KanaOracleCall): i64 {
+    return kana_circuit_cz(call.circuit, 0, 1);
+}
+
+# The oracle that changes the sign of |1011⟩ on four qubits, with the spare one, 4.
+fn marks_1011(ctx, call: *KanaOracleCall): i64 {
+    var c: *KanaCircuit = call.circuit;
+    var e = kana_circuit_pauli_x(c, 1) | kana_circuit_hadamard(c, 3);
+    e = e | kana_circuit_toffoli(c, 0, 1, 4) | kana_circuit_toffoli(c, 2, 4, 3) | kana_circuit_toffoli(c, 0, 1, 4);
+    return e | kana_circuit_hadamard(c, 3) | kana_circuit_pauli_x(c, 1);
+}
+
+# An oracle that only counts its calls, at `ctx`, and refuses the third.
+fn counts(ctx, call: *KanaOracleCall): i64 {
+    store64(ctx, load64(ctx) + 1);
+    if (load64(ctx) == 3) { return KANA_ERR_DIVISION_BY_ZERO; }
+    return KANA_ERR_NONE;
+}
+
+# Deutsch and Jozsa's circuit tells a constant function from a balanced one.
+# rust src/circuit.rs: test_deutsch_jozsa_constant, test_deutsch_jozsa_balanced
+# rust tests/integration.rs: test_deutsch_jozsa_constant_oracle, test_deutsch_jozsa_balanced_oracle
+fn deutsch_jozsa() {
+    test_group("Deutsch and Jozsa");
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    var b: KanaBuf;
+    kana_circuit_init(&c);
+    kana_state_init(&s);
+    kana_buf_init(&b);
+    var rs: f64[2];
+    rs[0] = 0.5;
+    rs[1] = 0.5;
+    ok(kana_circuit_deutsch_jozsa(&c, 2, 0, 0), "f(x) = 0");
+    ok(kana_circuit_execute_with_measurement(&s, &b, &c, &rs, 2), "run");
+    assert(load64(b.ptr + 8) == 0 && load64(b.ptr + 24) == 0, "measures 00");
+    ok(kana_circuit_deutsch_jozsa(&c, 2, &first_bit, 0), "f(x) = x₀");
+    ok(kana_circuit_execute_with_measurement(&s, &b, &c, &rs, 2), "run");
+    assert(load64(b.ptr + 8) == 1 && load64(b.ptr + 24) == 0, "measures 10");
+    refused(kana_circuit_deutsch_jozsa(&c, -1, 0, 0), KANA_ERR_INVALID_PARAMETER, "fewer inputs than none");
+    kana_buf_drop(&b);
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# Grover's search finds what it seeks with the probability sin²((2k + 1) θ), sin θ = 2^(−n/2).
+# rust src/circuit.rs: test_grover_4_qubits_finds_marked_state, test_grover_ancillas_return_to_zero
+# rust src/circuit.rs: test_grover_zero_qubits_is_empty
+# rust tests/integration.rs: test_grover_2q_finds_target
+fn grover() {
+    test_group("Grover");
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    kana_circuit_init(&c);
+    kana_state_init(&s);
+    ok(kana_circuit_grover(&c, 2, 1, &both_ones, 0), "two qubits, one round");
+    ok(kana_circuit_execute(&s, &c), "run");
+    assert_chance(&s, 3, 1.0, 0.000000000000001, "finds |11⟩ for certain");
+    var k = 1;
+    while (k <= 4) {
+        ok(kana_circuit_grover(&c, 4, k, &marks_1011, 0), "four qubits");
+        assert_eq(kana_circuit_num_qubits(&c), 5, "and one to spare");
+        ok(kana_circuit_execute(&s, &c), "run");
+        var sn, cs = _kana_sin_cos(f64_from(2 * k + 1) * 0.25268025514207865);
+        assert_chance(&s, 22, sn * sn, 0.00000000000001, "|1011⟩ with sin²((2k + 1) θ)");
+        k = k + 1;
+    }
+    var n = 1;
+    while (n <= 7) {
+        var calls = 0;
+        ok(kana_circuit_grover(&c, n, 2, &counts, &calls), "n qubits and an oracle that does nothing");
+        assert_eq(calls, 2, "asked once a round");
+        ok(kana_circuit_execute(&s, &c), "run");
+        var spare = kana_circuit_num_qubits(&c) - n;
+        var clean: f64 = 0.0;
+        var i = 0;
+        while (i < kana_state_dimension(&s)) {
+            var there, p = kana_state_probability(&s, i);
+            if ((i & ((1 << spare) - 1)) == 0) { clean = clean + p; }
+            i = i + 1;
+        }
+        assert_near(clean, 1.0, 0.00000000000002, "gives the spare qubits back as |0⟩");
+        # A uniform state is its own reflection, so each is as likely as before.
+        assert_chance(&s, 0, _kana_half_pow(n), 0.00000000000002, "and is uniform still");
+        n = n + 1;
+    }
+    var counted = 0;
+    var before = kana_circuit_num_gates(&c);
+    refused(kana_circuit_grover(&c, 2, 5, &counts, &counted), KANA_ERR_DIVISION_BY_ZERO, "an oracle that fails");
+    assert(counted == 3 && kana_circuit_num_gates(&c) == before, "ends the build, and the circuit is as it was");
+    counted = 0;
+    ok(kana_circuit_grover(&c, 0, 3, &counts, &counted), "no qubit");
+    assert(kana_circuit_num_qubits(&c) == 0 && kana_circuit_num_gates(&c) == 0 && counted == 0, "nothing to ask");
+    refused(kana_circuit_grover(&c, 2, -1, 0, 0), KANA_ERR_INVALID_PARAMETER, "fewer rounds than none");
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# The quantum Fourier transform is the discrete one, and its inverse undoes it.
+# rust src/circuit.rs: test_qft_1qubit, test_qft_inverse_qft_identity, test_qft_is_the_dft
+# rust tests/integration.rs: test_qft_inverse_qft_roundtrip, test_qft_3q_roundtrip
+fn fourier() {
+    test_group("the quantum Fourier transform");
+    var c: KanaCircuit;
+    var back: KanaCircuit;
+    var s: KanaStateVector;
+    kana_circuit_init(&c);
+    kana_circuit_init(&back);
+    kana_state_init(&s);
+    ok(kana_circuit_qft(&c, 1), "of one qubit");
+    halves(&c, 0, 1, "is H");
+    var n = 1;
+    while (n <= 5) {
+        var dim = 1 << n;
+        ok(kana_circuit_qft(&c, n), "the transform");
+        ok(kana_circuit_inverse_qft(&back, n), "and its inverse");
+        var scale: f64 = 1.0 / f64_sqrt(f64_from(dim));
+        var j = 0;
+        while (j < dim) {
+            _kana_state_basis(&s, n, j, 0);
+            ok(kana_circuit_execute_on(&s, &c, &s), "|j⟩");
+            var k = 0;
+            while (k < dim) {
+                var sn, cs = _kana_sin_cos(6.283185307179586 * f64_from((j * k) % dim) / f64_from(dim));
+                assert_amplitude(&s, k, scale * cs, scale * sn, 0.000000000000001, "e^(2πijk/N)/√N");
+                k = k + 1;
+            }
+            ok(kana_circuit_execute_on(&s, &back, &s), "back");
+            assert_amplitude(&s, j, 1.0, 0.0, 0.000000000000002, "|j⟩ again");
+            j = j + 1;
+        }
+        n = n + 1;
+    }
+    refused(kana_circuit_qft(&c, -1), KANA_ERR_INVALID_PARAMETER, "of fewer qubits than none");
+    ok(kana_circuit_qft(&c, 0), "of none");
+    assert_eq(kana_circuit_num_gates(&c), 0, "is nothing");
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    kana_circuit_drop(&back);
+    return 0;
+}
+
+# The variational ansatz, by its gates and for zero angles.
+# rust src/circuit.rs: test_vqe_ansatz_structure, test_vqe_ansatz_param_count
+# rust tests/integration.rs: test_vqe_ansatz_executes
+fn ansatz() {
+    test_group("the ansatz");
+    var c: KanaCircuit;
+    var err: KanaError;
+    kana_circuit_init(&c);
+    kana_error_init(&err);
+    var p: *f64 = floats(12);
+    ok(kana_circuit_vqe_ansatz(&c, 2, 1, p, 4), "two qubits, one layer");
+    assert(kana_circuit_num_qubits(&c) == 2 && kana_circuit_num_gates(&c) == 5, "2 Ry, 2 Rz and a CNOT");
+    ends_in(&c, 0, 1.0, "angles of 0 do nothing");
+    ok(kana_circuit_vqe_ansatz(&c, 3, 2, p, 12), "three qubits, two layers");
+    assert_eq(kana_circuit_num_gates(&c), 16, "16 gates");
+    refused(kana_circuit_vqe_ansatz(&c, 2, 1, p, 3, &err), KANA_ERR_INVALID_PARAMETER, "three angles");
+    assert_streq(text_of(&err), "invalid parameter: VQE ansatz needs 4 params (2 qubits × 2 × 1 layers), got 3",
+      "... of four");
+    refused(kana_circuit_vqe_ansatz(&c, 1000000, 0x7FFFFFFFFFFFFFFF, p, 4), KANA_ERR_INVALID_PARAMETER, "past an i64");
+    kana_error_drop(&err);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# Asserts that the two circuits end in the same state but for a phase.
+fn same_run(a: *KanaCircuit, b: *KanaCircuit, tol: f64, name): i64 {
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var z: KanaComplex;
+    kana_state_init(&s);
+    kana_state_init(&t);
+    ok(kana_circuit_execute(&s, a), "the one");
+    ok(kana_circuit_execute(&t, b), "... and the other");
+    ok(kana_state_inner_product(&z, &s, &t), name);
+    assert_near(z.re, 1.0, tol, name);
+    assert_near(z.im, 0.0, tol, name);
+    kana_state_drop(&s);
+    return kana_state_drop(&t);
+}
+
+# What the optimizer joins, what it takes out, and what it leaves.
+# rust src/circuit.rs: test_optimize_fuses_adjacent_single_qubit, test_optimize_preserves_different_targets
+# rust src/circuit.rs: test_optimize_preserves_two_qubit_gates, test_optimize_preserves_measurements
+# rust src/circuit.rs: test_optimize_cancels_inverse_pairs, test_optimize_cancels_cnot_pair
+# rust src/circuit.rs: test_optimize_cancels_and_fuses_mixed, test_optimize_checks_operators_not_names
+# rust src/circuit.rs: test_optimize_long_runs
+fn optimizer() {
+    test_group("the optimizer");
+    var c: KanaCircuit;
+    var o: KanaCircuit;
+    var op: KanaOperator;
+    kana_circuit_init(&c, 1);
+    kana_circuit_init(&o);
+    kana_operator_init(&op);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_pauli_z(&c, 0);
+    kana_circuit_pauli_x(&c, 0);
+    ok(kana_circuit_optimize(&o, &c), "H, Z, X");
+    assert_eq(kana_circuit_num_gates(&o), 1, "become one");
+    assert_streq(_kana_gate_text(_kana_gate_at(&o, 0)), "H+Z+X", "named after all three");
+    same_run(&c, &o, 0.000000000000001, "that does the same");
+    fresh(&c, 1);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_hadamard(&c, 0);
+    ok(kana_circuit_optimize(&o, &c), "H, H");
+    assert_eq(kana_circuit_num_gates(&o), 0, "are nothing");
+    fresh(&c, 1);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_pauli_x(&c, 0);
+    kana_circuit_pauli_x(&c, 0);
+    kana_circuit_pauli_z(&c, 0);
+    ok(kana_circuit_optimize(&o, &c), "H, X, X, Z");
+    assert_eq(kana_circuit_num_gates(&o), 1, "become one");
+    fresh(&c, 1);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_measure(&c, 0);
+    kana_circuit_pauli_x(&c, 0);
+    ok(kana_circuit_optimize(&c, &c), "H, M, X, in place");
+    assert_eq(kana_circuit_num_gates(&c), 3, "stay three");
+    fresh(&c, 2);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_pauli_x(&c, 1);
+    ok(kana_circuit_optimize(&o, &c), "H(0), X(1)");
+    assert_eq(kana_circuit_num_gates(&o), 2, "stay two");
+    fresh(&c, 2);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_cnot(&c, 0, 1);
+    kana_circuit_hadamard(&c, 0);
+    ok(kana_circuit_optimize(&o, &c), "H(0), CNOT, H(0)");
+    assert_eq(kana_circuit_num_gates(&o), 3, "stay three");
+    same_run(&c, &o, 0.000000000000001, "that do the same");
+    fresh(&c, 2);
+    kana_circuit_cnot(&c, 0, 1);
+    kana_circuit_cnot(&c, 0, 1);
+    ok(kana_circuit_optimize(&o, &c), "CNOT, CNOT");
+    assert_eq(kana_circuit_num_gates(&o), 0, "are nothing");
+    kana_circuit_cnot(&c, 0, 1);
+    kana_circuit_cnot(&c, 1, 0);
+    ok(kana_circuit_optimize(&o, &c), "CNOT(0, 1), CNOT(1, 0)");
+    assert_eq(kana_circuit_num_gates(&o), 2, "are not");
+    # Matrices count, and names do not.
+    fresh(&c, 1);
+    kana_operator_rx(&op, 0.3);
+    kana_circuit_add_gate(&c, "H", 0, &op);
+    kana_circuit_add_gate(&c, "H", 0, &op);
+    ok(kana_circuit_optimize(&o, &c), "two Rx(0.3) called H");
+    assert_eq(kana_circuit_num_gates(&o), 1, "become one");
+    same_run(&c, &o, 0.000000000000001, "that does the same");
+    fresh(&c, 2);
+    kana_circuit_phase_s(&c, 0);
+    kana_operator_phase_s(&op);
+    kana_operator_dagger(&op, &op);
+    kana_circuit_add_gate(&c, "Sdg", 0, &op);
+    _kana_circuit_controlled_phase(&c, 0, 1, 0.7, 0);
+    _kana_circuit_controlled_phase(&c, 0, 1, -0.7, 0);
+    ok(kana_circuit_optimize(&o, &c), "S, S†, CP(0.7), CP(-0.7)");
+    assert_eq(kana_circuit_num_gates(&o), 0, "are nothing");
+    fresh(&c, 2);
+    kana_operator_cz(&op);
+    kana_circuit_add_two_qubit_gate(&c, "CNOT", 0, 1, &op);
+    kana_circuit_cnot(&c, 0, 1);
+    ok(kana_circuit_optimize(&o, &c), "a CZ called CNOT, and a CNOT");
+    assert_eq(kana_circuit_num_gates(&o), 2, "stay two");
+    fresh(&c, 1);
+    var k = 0;
+    while (k < 5000) {
+        kana_circuit_rz(&c, 0, 0.001 * f64_from(k));
+        k = k + 1;
+    }
+    ok(kana_circuit_optimize(&o, &c), "5,000 rotations");
+    assert(kana_circuit_num_gates(&o) < 3, "become one, but where they come to nothing");
+    same_run(&c, &o, 0.000000000001, "that does the same");
+    kana_operator_drop(&op);
+    kana_circuit_drop(&c);
+    kana_circuit_drop(&o);
+    return 0;
+}
+
+# The circuit as OpenQASM, a C string.
+fn qasm(c: *KanaCircuit): cstring {
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(kana_circuit_to_qasm(c, &b), "as OpenQASM");
+    var p = c_string(&b);
+    kana_buf_drop(&b);
+    return p;
+}
+
+# Asserts the statements of `c` after the two lines that every program starts with.
+fn says(c: *KanaCircuit, want: cstring, name): i64 {
+    var head = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n";
+    var text = qasm(c);
+    assert_eq(memeq(text, head, strlen(head)), 1, "its head");
+    return assert_streq(text + strlen(head), want, name);
+}
+
+# Gates that OpenQASM has.
+# rust src/circuit.rs: test_qasm_bell_circuit, test_qasm_rotation_gates, test_qasm_toffoli, test_qasm_no_measurements
+# rust src/circuit.rs: test_qasm_rotation_angles_keep_their_sign, test_qasm_uses_matrix_not_name
+fn qasm_gates() {
+    test_group("OpenQASM");
+    var c: KanaCircuit;
+    var op: KanaOperator;
+    kana_circuit_init(&c, 2);
+    kana_operator_init(&op);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_cnot(&c, 0, 1);
+    kana_circuit_measure(&c, 0);
+    kana_circuit_measure(&c, 1);
+    says(&c, "qreg q[2];\ncreg c[2];\nh q[0];\ncx q[0], q[1];\nmeasure q[0] -> c[0];\nmeasure q[1] -> c[1];\n",
+      "a Bell pair");
+    fresh(&c, 1);
+    kana_circuit_pauli_x(&c, 0);
+    kana_circuit_pauli_y(&c, 0);
+    kana_circuit_pauli_z(&c, 0);
+    kana_circuit_phase_s(&c, 0);
+    kana_circuit_phase_t(&c, 0);
+    kana_operator_phase_t(&op);
+    kana_operator_dagger(&op, &op);
+    kana_circuit_add_gate(&c, "any", 0, &op);
+    kana_operator_phase_s(&op);
+    kana_operator_dagger(&op, &op);
+    kana_circuit_add_gate(&c, "name", 0, &op);
+    kana_operator_identity(&op, 2);
+    kana_circuit_add_gate(&c, "at all", 0, &op);
+    says(&c, "qreg q[1];\nx q[0];\ny q[0];\nz q[0];\ns q[0];\nt q[0];\ntdg q[0];\nsdg q[0];\nid q[0];\n",
+      "the named gates");
+    fresh(&c, 1);
+    kana_circuit_rx(&c, 0, -0.5);
+    kana_circuit_ry(&c, 0, -1.25);
+    kana_circuit_rz(&c, 0, -2.0);
+    kana_circuit_rx(&c, 0, 3.5);
+    kana_operator_phase(&op, 0.5);
+    kana_circuit_add_gate(&c, "P", 0, &op);
+    says(&c, "qreg q[1];\nrx(-0.5) q[0];\nry(-1.25) q[0];\nrz(-2) q[0];\nrx(3.5) q[0];\nu1(0.5) q[0];\n",
+      "rotations, signs and all");
+    fresh(&c, 2);
+    kana_operator_pauli_x(&op);
+    kana_circuit_add_gate(&c, "H", 0, &op);
+    says(&c, "qreg q[2];\nx q[0];\n", "an X called H is an X");
+    fresh(&c, 3);
+    kana_circuit_toffoli(&c, 0, 1, 2);
+    kana_circuit_fredkin(&c, 2, 1, 0);
+    kana_circuit_swap(&c, 0, 2);
+    kana_circuit_cz(&c, 1, 2);
+    says(&c, "qreg q[3];\nccx q[0], q[1], q[2];\ncswap q[2], q[1], q[0];\nswap q[0], q[2];\ncz q[1], q[2];\n",
+      "gates on more qubits");
+    kana_operator_drop(&op);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# Number k of those in the brackets of the first statement in `text` that starts with `name`, or a NaN.
+fn angle_of(text: cstring, name: cstring, k): f64 {
+    var n = strlen(name);
+    var p = text;
+    while (load8(p) != 0 && (strlen(p) < n || memeq(p, name, n) == 0)) { p = p + 1; }
+    if (load8(p) == 0) { return F64_NAN; }
+    p = p + n;
+    while (k > 0) {
+        while (load8(p) != 44) { p = p + 1; }
+        p = p + 1;
+        k = k - 1;
+    }
+    var len = 0;
+    while (load8(p + len) != 44 && load8(p + len) != 41) { len = len + 1; }
+    var x: f64 = f64_parse_n(p, len);
+    return x;
+}
+
+# Gates that OpenQASM has by their angles, which make the same matrix, and gates that it has not.
+# rust src/circuit.rs: test_qasm_fused_gate_exports_u3, test_qasm_controlled_gates
+# rust src/circuit.rs: test_qasm_unsupported_and_deserialized
+fn qasm_angles() {
+    test_group("OpenQASM by angles");
+    var c: KanaCircuit;
+    var u: KanaOperator;
+    var v: KanaOperator;
+    kana_circuit_init(&c, 1);
+    kana_operator_init(&u);
+    kana_operator_init(&v);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_phase_t(&c, 0);
+    ok(kana_circuit_optimize(&c, &c), "T H");
+    var text = qasm(&c);
+    # u3(θ, φ, λ) is Rz(φ) Ry(θ) Rz(λ) but for a phase, so |Tr U†V| is 2.
+    ok(kana_operator_from_zyz(&u, 0.0, angle_of(text, "u3(", 1), angle_of(text, "u3(", 0), angle_of(text, "u3(", 2)),
+      "its u3");
+    ok(kana_operator_dagger(&u, &u), "... undone");
+    ok(kana_operator_multiply(&u, &u, _kana_gate_op(_kana_gate_at(&c, 0))), "after the gate");
+    var m: *f64 = kana_operator_elements(&u);
+    assert_near(_kana_hypot(m[0] + m[6], m[1] + m[7]), 2.0, 0.000000000000001, "is a phase alone");
+    fresh(&c, 1);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_pauli_z(&c, 0);
+    ok(kana_circuit_optimize(&c, &c), "Z H");
+    assert_near(angle_of(qasm(&c), "ry(", 0), -PI / 2.0, 0.0000000000000003, "is Ry(-π/2)");
+    # Controlled gates, the control on either qubit.
+    fresh(&c, 2);
+    ok(kana_operator_pauli_x(&u), "X");
+    kana_circuit_controlled_u(&c, 0, 1, &u);
+    says(&c, "qreg q[2];\ncx q[0], q[1];\n", "a controlled X is a CNOT");
+    fresh(&c, 2);
+    kana_operator_swap(&u);
+    kana_operator_cnot(&v);
+    kana_operator_multiply(&v, &u, &v);
+    kana_operator_multiply(&v, &v, &u);
+    kana_circuit_add_two_qubit_gate(&c, "back", 0, 1, &v);
+    says(&c, "qreg q[2];\ncx q[1], q[0];\n", "a CNOT the other way round");
+    fresh(&c, 2);
+    _kana_circuit_controlled_phase(&c, 1, 0, 0.25, 0);
+    says(&c, "qreg q[2];\ncu1(0.25) q[1], q[0];\n", "a controlled phase");
+    fresh(&c, 2);
+    ok(kana_operator_from_zyz(&u, 0.4, 0.3, 1.1, -0.7), "a unitary with a phase");
+    kana_circuit_controlled_u(&c, 0, 1, &u);
+    text = qasm(&c);
+    var theta: f64 = angle_of(text, "cu3(", 0);
+    var phi: f64 = angle_of(text, "cu3(", 1);
+    var lambda: f64 = angle_of(text, "cu3(", 2);
+    var psi: f64 = angle_of(text, "u1(", 0);
+    assert_eq(has(text, ") q[0], q[1];\nu1("), 1, "controlled: a cu3, and a u1 on the control");
+    ok(kana_operator_from_zyz(&v, psi + (phi + lambda) / 2.0, phi, theta, lambda), "made again");
+    assert_near_all(kana_operator_elements(&v), kana_operator_elements(&u), 8, 0.000000000000001,
+      "is the same, phase and all");
+    # √SWAP is no controlled gate.
+    var s: *f64 = floats(32);
+    s[0] = 1.0; s[10] = 0.5; s[11] = 0.5; s[12] = 0.5; s[13] = -0.5;
+    s[18] = 0.5; s[19] = -0.5; s[20] = 0.5; s[21] = 0.5; s[30] = 1.0;
+    ok(kana_operator_new(&u, 4, s, 16), "√SWAP");
+    fresh(&c, 2);
+    kana_circuit_add_two_qubit_gate(&c, "SQ\nSWAP", 0, 1, &u);
+    says(&c, "qreg q[2];\n// unsupported: SQ?SWAP q[0], q[1]\n", "is a comment, of one line");
+    var l: *f64 = floats(128);
+    _kana_set_identity(l, 8);
+    l[0] = -1.0;
+    ok(kana_operator_new(&u, 8, l, 64), "the sign of |000⟩");
+    fresh(&c, 3);
+    kana_circuit_add_three_qubit_gate(&c, "N", 0, 1, 2, &u);
+    says(&c, "qreg q[3];\n// unsupported: N q[0], q[1], q[2]\n", "is a comment too");
+    kana_operator_drop(&u);
+    kana_operator_drop(&v);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# The circuit's diagram, a C string.
+fn diagram(c: *KanaCircuit): cstring {
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(kana_circuit_display(c, &b), "a diagram");
+    var p = c_string(&b);
+    kana_buf_drop(&b);
+    return p;
+}
+
+# Diagrams, whole.
+# rust src/circuit.rs: test_display_bell_circuit, test_display_toffoli_circuit, test_display_aligns_columns
+fn diagrams() {
+    test_group("diagrams");
+    var c: KanaCircuit;
+    var op: KanaOperator;
+    kana_circuit_init(&c, 2);
+    kana_operator_init(&op);
+    assert_streq(diagram(&c), "q0: ─\nq1: ─\n", "no gate");
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_cnot(&c, 0, 1);
+    kana_circuit_measure(&c, 0);
+    kana_circuit_measure(&c, 1);
+    assert_streq(diagram(&c), "q0: ─H──●──M─────\nq1: ────X─────M──", "a Bell pair");
+    fresh(&c, 3);
+    kana_circuit_swap(&c, 0, 2);
+    kana_circuit_toffoli(&c, 0, 1, 2);
+    kana_circuit_fredkin(&c, 2, 0, 1);
+    kana_circuit_cz(&c, 1, 2);
+    kana_operator_hadamard(&op);
+    kana_circuit_controlled_u(&c, 2, 0, &op);
+    assert_streq(diagram(&c), "q0: ─×──●──×─────U──\nq1: ─│──●──×──●──│──\nq2: ─×──X──●──●──●──",
+      "gates on more qubits");
+    fresh(&c, 2);
+    kana_circuit_rx(&c, 0, 0.1);
+    kana_circuit_hadamard(&c, 1);
+    kana_circuit_pauli_x(&c, 1);
+    ok(kana_circuit_optimize(&c, &c), "joined");
+    kana_operator_cnot(&op);
+    kana_circuit_add_two_qubit_gate(&c, "⟨iSW⟩", 1, 0, &op);
+    assert_streq(diagram(&c), "q0: ─Rx─────⟨iSW⟩─\nq1: ────H+X─⟨iSW⟩─", "each column as wide as its widest name");
+    fresh(&c, 11);
+    kana_circuit_cnot(&c, 0, 10);
+    var text = diagram(&c);
+    assert_eq(memeq(text, " q0: ─●──\n q1: ─│──\n", 34), 1, "numbers to the right");
+    assert_eq(has(text, "\nq10: ─X──"), 1, "... of the longest");
+    kana_operator_drop(&op);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# A refused allocation, at each place one can be, leaves the output as it was.
+fn starved() {
+    test_group("no memory");
+    var c: KanaCircuit;
+    var o: KanaCircuit;
+    var s: KanaStateVector;
+    var b: KanaBuf;
+    kana_circuit_init(&c);
+    kana_state_init(&s);
+    ok(kana_circuit_qft(&c, 3), "a circuit");
+    var grants = 0;
+    var e = KANA_ERR_OUT_OF_MEMORY;
+    while (e == KANA_ERR_OUT_OF_MEMORY && grants < 200) {
+        kana_circuit_init(&o, 0, fail_after_n_allocs(grants));
+        e = kana_circuit_clone(&o, &c);
+        if (e != KANA_ERR_NONE) { assert(o.gates.ptr == 0 && o.num_qubits == 0, "a copy that cannot be made"); }
+        grants = grants + 1;
+    }
+    assert(e == KANA_ERR_NONE && grants > 10, "until there is enough for one");
+    kana_circuit_drop(&o);
+    grants = 0;
+    e = KANA_ERR_OUT_OF_MEMORY;
+    while (e == KANA_ERR_OUT_OF_MEMORY && grants < 200) {
+        kana_circuit_init(&o, 0, fail_after_n_allocs(grants));
+        e = kana_circuit_grover(&o, 4, 1, 0, 0);
+        if (e != KANA_ERR_NONE) { assert(o.gates.ptr == 0 && o.num_qubits == 0, "a search that cannot be built"); }
+        grants = grants + 1;
+    }
+    ok(e, "until there is enough");
+    kana_circuit_drop(&o);
+    kana_state_init(&s, fail_after_n_allocs(0));
+    refused(kana_circuit_execute(&s, &c), KANA_ERR_OUT_OF_MEMORY, "a run");
+    kana_buf_init(&b, fail_after_n_allocs(1));
+    refused(kana_circuit_to_qasm(&c, &b), KANA_ERR_OUT_OF_MEMORY, "OpenQASM");
+    refused(kana_circuit_display(&c, &b), KANA_ERR_OUT_OF_MEMORY, "a diagram");
+    assert_eq(b.len, 0, "and nothing was written");
+    kana_buf_drop(&b);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    gates();
+    checked();
+    runs();
+    deutsch_jozsa();
+    grover();
+    fourier();
+    ansatz();
+    optimizer();
+    qasm_gates();
+    qasm_angles();
+    diagrams();
+    starved();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

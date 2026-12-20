@@ -79,7 +79,20 @@
 - [x] `tracing`: traced error constructors, trace spans on expensive entry points
 - [x] Scale benchmarks (circuits to 18 qubits, eigen 64×64, dynamics, sampling)
 
-## V2.0 — Advanced Compilation & Simulation
+## V2.0 — The port to Cyrius
+
+- [x] Every module but the hisab bridge, with 280 of 1.1.1's 291 tests ported; 10 wait with the bridge, and one has no counterpart
+- [x] The truth gate: 24 functions against their exact values, the same bits on three targets
+- [x] Seven results repaired where 1.1.1 lost digits or was wrong ([ADR 0006](../adr/0006-port-api-divergences.md))
+- [x] Builder handles that are of one builder; `parallel` functions that return their error
+- [ ] The release: `VERSION`, by the maintainer's word
+- [ ] The audit after the release, and its repairs
+- [ ] The hisab bridge, as a bundle of its own
+- [ ] joshua and kiran
+
+## V2.x — Advanced Compilation & Simulation
+
+Each with its own ADR and truth rows.
 
 - [ ] Mixed-state concurrence (Wootters formula)
 - [ ] Steady-state Lindblad solver
@@ -88,8 +101,6 @@
 - [ ] Multi-qubit MLE tomography
 - [ ] Full KAK decomposition with local unitaries (1.1.1 computes exact Weyl coordinates and CNOT count, not A₁, A₂, B₁, B₂)
 - [ ] Synthesis of general 2-qubit unitaries for QASM export (today: `// unsupported` comment)
-- [ ] `QuantumBuilder` handles branded per builder (cross-builder misuse is a documented panic today)
-- [ ] Fallible (`Result`) variants of `parallel::apply_*_par`
 - [ ] Commutation analysis in optimizer
 - [ ] SIMD-optimized amplitude pair iteration
 - [ ] DAG-based circuit IR + pass manager (feature: `compile`)

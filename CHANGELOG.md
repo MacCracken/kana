@@ -4,6 +4,46 @@ All notable changes to kana will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+**Kana is a Cyrius library.** Every module of the Rust crate 1.1.1 is ported but `bridge`, the conversions to hisab's types, which follows. The
+crate stays on crates.io as 1.1.1.
+
+### Breaking
+
+- The whole interface: functions `kana_*` that return a code and write to records the caller owns. [Migration](docs/guides/migration-2.0.md).
+- `bridge` is not there yet.
+- A qubit that is used twice is found when the program runs, not when it is compiled ([ADR 0007](docs/adr/0007-no-cloning-at-run-time.md)).
+- What else a call does differently is listed in [ADR 0006](docs/adr/0006-port-api-divergences.md).
+
+### Added
+
+- The truth gate ([ADR 0005](docs/adr/0005-truth-gate.md)): 24 functions against their exact values in MPFR, 1,973 rows, and one digest of every
+  result's bits on x86_64 ELF, x86_64 PE and aarch64.
+- Handles of `kana_builder_*` belong to one builder, and `kana_apply_*_par` return why they refused: both were on the roadmap.
+- A fuzzer of every type's JSON reader, five examples held to closed forms, and `scripts/gates.sh`, which runs every check.
+
+### Fixed
+
+Results that 1.1.1 got wrong, or lost digits of:
+
+- **Fidelity of nearly pure states.** A purity within 1e-10 of 1 was taken for 1: 0.5 for diag(1 − 5e-11, 5e-11) and I/2, where it is 0.500007071.
+  And it is now worked out from singular values, right to ε and not to √ε.
+- **Entanglement of formation** lost every digit below a concurrence of some 1e-8, and was 0 below 1e-10. A NaN gave 1.
+- **The small eigenvalue of a 2 × 2 matrix** was a difference of nearly equal numbers, so a nearly pure qubit's was noise of 1e-16.
+- **Entropy** left out eigenvalues up to 1e-15, and could be below 0.
+- **Concurrence** underflowed to 0 for tiny values, and **Pauli expectations** rounded counts past 2^53 before subtracting them.
+- **OpenQASM**: a line break in the name of a gate read from JSON could end its comment and add statements.
+- **Registration with daimon** goes to `/v1/agents` and reads an integer `id`, which is what daimon serves.
+
+### Performance
+
+A call takes longer than the crate's: [62 benches side by side](docs/benchmarks-rust-v-cyrius.md). Speed is measured in this port, and not gated.
+
+### Removed
+
+- Cargo, criterion and the rest of the Rust tooling. 1.1.1's source is in `rust-old/`, read as text alone.
+
 ## [1.1.1] — 2026-12-14
 
 P(-1) audit release: toolchain and dependency refresh, a correctness sweep, and kernel/solver performance work. Every public signature is unchanged. Several results change because the functions were wrong (see **Fixed**); input that used to be accepted and mis-handled is now rejected (see **Changed**).

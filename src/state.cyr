@@ -1,0 +1,586 @@
+# state.cyr — state vectors: kets, their norms and products, measurement by the Born rule, and the Bloch sphere.
+# spec: state.rs
+#
+# An n-qubit state has 2^n complex amplitudes. Qubit 0 is the most significant bit of a basis index: of two qubits,
+# index 1 is |01⟩, qubit 0 in |0⟩ and qubit 1 in |1⟩.
+#
+# Every function that gives a state or a list puts it in an `out` record, which must have been initialised: what it held
+# is freed when the function succeeds, and it is as it was when the function fails. So `out` may be one of the operands.
+
+# A state vector. It owns its amplitudes: call kana_state_init on a new one before anything else (a struct local starts
+# with whatever the stack held), and kana_state_drop when done with it.
+struct KanaStateVector {
+    amps: KanaBuf;             # KanaComplexes
+    num_qubits;
+}
+
+# Polar angles on the Bloch sphere: theta in [0, π] from |0⟩, phi in [0, 2π), which is 0 at the poles, where it has no
+# meaning.
+struct KanaBlochAngles { theta: f64; phi: f64; }
+
+# A point of the Bloch ball.
+struct KanaBlochVector { x: f64; y: f64; z: f64; }
+
+# Makes `s` a new state with no amplitude, its memory to come from the Allocator `owner` (0: the freelist).
+fn kana_state_init(s: *KanaStateVector, owner = 0): i64 {
+    s.num_qubits = 0;
+    return kana_buf_init(_kana_state_buf(s), owner);
+}
+
+# Frees what `s` holds and leaves it with no amplitude, with the same owner.
+fn kana_state_drop(s: *KanaStateVector): i64 {
+    s.num_qubits = 0;
+    return kana_buf_drop(_kana_state_buf(s));
+}
+
+# The amplitudes' buffer inside `s`.
+#must_use
+fn _kana_state_buf(s: *KanaStateVector): *KanaBuf {
+    return s;
+}
+
+# Gives `out` the amplitudes in `next`, 2^n of them, in place of its own.
+fn _kana_state_take(out: *KanaStateVector, next: *KanaBuf, n): i64 {
+    out.num_qubits = n;
+    return _kana_buf_move(_kana_state_buf(out), next);
+}
+
+# Makes `out` a copy of `s`.
+fn kana_state_clone(out: *KanaStateVector, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    return _kana_state_copy(out, _kana_f64s(s.amps.ptr), s.num_qubits, err);
+}
+
+# Makes `out` the state of `n` qubits with the 2^n amplitudes at `amps`, unchecked.
+fn _kana_state_copy(out: *KanaStateVector, amps: *f64, n, err: *KanaError): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.amps.owner);
+    if (_kana_buf_append(&next, amps, 1 << n, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return _kana_state_take(out, &next, n);
+}
+
+# log2 of `dim` when that is a power of two, else -1.
+#must_use
+#pure
+fn _kana_qubits_of(dim): i64 {
+    if (dim <= 0 || (dim & (dim - 1)) != 0) { return -1; }
+    var n = 0;
+    while ((1 << n) < dim) { n = n + 1; }
+    return n;
+}
+
+# Makes `out` the state with the `dim` amplitudes at `amps`, KanaComplexes. `dim` must be a power of two, every
+# amplitude finite, and the norm within KANA_NORM_TOLERANCE of 1.
+fn kana_state_new(out: *KanaStateVector, amps, dim, err: *KanaError = 0): i64 {
+    var n = _kana_qubits_of(dim);
+    if (n < 0) { return _kana_invalid(err, "dimension {i} is not a power of 2", dim); }
+    var norm: f64 = _kana_norm(amps, dim);
+    if (f64_is_finite(norm) == 0) { return _kana_not_finite(err, amps, dim); }
+    if (f64_abs(norm - 1.0) > KANA_NORM_TOLERANCE) { return _kana_not_normalized(err, norm); }
+    return _kana_state_copy(out, amps, n, err);
+}
+
+# The error that names the first amplitude that is not finite, or an infinite norm when every one is.
+fn _kana_not_finite(err: *KanaError, amps: *f64, dim): i64 {
+    var i = 0;
+    while (i < dim) {
+        if (_kana_finite2(amps[2 * i], amps[2 * i + 1]) == 0) {
+            return _kana_invalid(err, "amplitude {i} is not finite: ({:?}, {:?})", i, amps[2 * i], amps[2 * i + 1]);
+        }
+        i = i + 1;
+    }
+    return _kana_not_normalized(err, F64_INFINITY);
+}
+
+# √(Σ |αᵢ|²) over the `dim` amplitudes at `amps`.
+#must_use
+fn _kana_norm(amps: *f64, dim): f64 {
+    return f64_sqrt(_kana_weight(amps, dim));
+}
+
+# Σ |αᵢ|² over the `dim` amplitudes at `amps`, each 1,024 summed by themselves: the rounding of a long sum then grows
+# with its number of blocks and not of terms.
+#must_use
+fn _kana_weight(amps: *f64, dim): f64 {
+    var total: f64 = 0.0;
+    var at = 0;
+    while (at < 2 * dim) {
+        var count = 2 * dim - at;
+        if (count > 2048) { count = 2048; }
+        total = total + _kana_sum_squares(amps + at, count);
+        at = at + count;
+    }
+    return total;
+}
+
+# The bytes that the amplitudes of n qubits take, or the largest i64 when that is too many to say.
+#must_use
+#pure
+fn kana_state_memory_bytes(n): i64 {
+    if (n < 0) { return 0; }
+    if (n > 58) { return 0x7FFFFFFFFFFFFFFF; }
+    return _KANA_C << n;
+}
+
+# Makes `out` the state |0…0⟩ of n qubits, 1 to KANA_MAX_QUBITS. kana_state_memory_bytes says what it will take.
+fn kana_state_zero(out: *KanaStateVector, n, err: *KanaError = 0): i64 {
+    if (n < 1 || n > KANA_MAX_QUBITS) {
+        return _kana_invalid(err, "num_qubits must be 1..={i}, got {i}", KANA_MAX_QUBITS, n);
+    }
+    return _kana_state_basis(out, n, 0, err);
+}
+
+# Makes `out` the basis state |i⟩ of n qubits.
+fn _kana_state_basis(out: *KanaStateVector, n, i, err: *KanaError): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.amps.owner);
+    if (_kana_buf_zeroed(&next, 1 << n, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    store64(next.ptr + _KANA_C * i, 1.0);
+    return _kana_state_take(out, &next, n);
+}
+
+# Makes `out` the one-qubit state a|0⟩ + b|1⟩ for real a and b.
+fn _kana_state_real(out: *KanaStateVector, a: f64, b: f64, err: *KanaError): i64 {
+    var amps: f64[4];
+    amps[0] = a;
+    amps[1] = 0.0;
+    amps[2] = b;
+    amps[3] = 0.0;
+    return _kana_state_copy(out, &amps, 1, err);
+}
+
+# Makes `out` the one-qubit state |1⟩.
+fn kana_state_one(out: *KanaStateVector, err: *KanaError = 0): i64 {
+    return _kana_state_real(out, 0.0, 1.0, err);
+}
+
+# Makes `out` the one-qubit state |+⟩ = (|0⟩ + |1⟩)/√2.
+fn kana_state_plus(out: *KanaStateVector, err: *KanaError = 0): i64 {
+    return _kana_state_real(out, _KANA_FRAC_1_SQRT_2, _KANA_FRAC_1_SQRT_2, err);
+}
+
+# Makes `out` the one-qubit state |−⟩ = (|0⟩ − |1⟩)/√2.
+fn kana_state_minus(out: *KanaStateVector, err: *KanaError = 0): i64 {
+    return _kana_state_real(out, _KANA_FRAC_1_SQRT_2, -_KANA_FRAC_1_SQRT_2, err);
+}
+
+# How many qubits the state has.
+#must_use
+fn kana_state_num_qubits(s: *KanaStateVector): i64 {
+    return s.num_qubits;
+}
+
+# How many amplitudes the state has.
+#must_use
+fn kana_state_dimension(s: *KanaStateVector): i64 {
+    return s.amps.len;
+}
+
+# The state's amplitudes, kana_state_dimension KanaComplexes, until it is next written to or dropped.
+#must_use
+fn kana_state_amplitudes(s: *KanaStateVector): *f64 {
+    return s.amps.ptr;
+}
+
+# Puts amplitude i at `out` and returns 1, or returns 0 when there is none.
+fn kana_state_amplitude(out: *KanaComplex, s: *KanaStateVector, i): i64 {
+    return _kana_entry(out, s.amps.ptr, s.amps.len, i);
+}
+
+# Puts complex number i of the `n` at `p` at `out` and returns 1, or returns 0 when there is none.
+fn _kana_entry(out: *KanaComplex, p: *f64, n, i): i64 {
+    if (i < 0 || i >= n) { return 0; }
+    out.re = p[2 * i];
+    out.im = p[2 * i + 1];
+    return 1;
+}
+
+# The norm, 1 for a valid state.
+#must_use
+fn kana_state_norm(s: *KanaStateVector): f64 {
+    return _kana_norm(s.amps.ptr, s.amps.len);
+}
+
+# Divides the state by its norm, which takes off the drift of many gates. A zero state, or one that is not finite, is
+# left as it is.
+fn kana_state_renormalize(s: *KanaStateVector): i64 {
+    var n: f64 = kana_state_norm(s);
+    if ((n > 0.0) == 0 || f64_is_finite(n) == 0 || f64_abs(n - 1.0) <= _KANA_EPSILON) { return 0; }
+    var inv: f64 = 1.0 / n;
+    var p: *f64 = _kana_f64s(s.amps.ptr);
+    var k = 0;
+    while (k < 2 * s.amps.len) {
+        p[k] = p[k] * inv;
+        k = k + 1;
+    }
+    return 0;
+}
+
+# |α|² of the amplitude at `p`.
+#must_use
+fn _kana_chance(p: *f64): f64 {
+    var re: f64 = p[0];
+    var im: f64 = p[1];
+    return re * re + im * im;
+}
+
+# (1, the probability of measuring the basis state |i⟩), or (0, 0.0) when there is none.
+#must_use
+fn kana_state_probability(s: *KanaStateVector, i): (i64, f64) {
+    if (i < 0 || i >= s.amps.len) { return (0, 0.0); }
+    return (1, _kana_chance(s.amps.ptr + _KANA_C * i));
+}
+
+# Makes `out` the probabilities of all the basis states, f64s.
+fn kana_state_probabilities(out: *KanaBuf, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.owner);
+    if (_kana_buf_zeroed(&next, s.amps.len, 8) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var to: *f64 = _kana_f64s(next.ptr);
+    var i = 0;
+    while (i < s.amps.len) {
+        to[i] = _kana_chance(s.amps.ptr + _KANA_C * i);
+        i = i + 1;
+    }
+    return _kana_buf_move(out, &next);
+}
+
+# (The most probable basis state, its probability): the last of equal ones.
+#must_use
+fn kana_state_most_probable(s: *KanaStateVector): (i64, f64) {
+    var best = 0;
+    var most: f64 = 0.0;
+    var i = 0;
+    while (i < s.amps.len) {
+        var p: f64 = _kana_chance(s.amps.ptr + _KANA_C * i);
+        if (p >= most) {
+            most = p;
+            best = i;
+        }
+        i = i + 1;
+    }
+    return (best, most);
+}
+
+# How many basis states have a probability above KANA_NORM_TOLERANCE.
+#must_use
+fn kana_state_support_size(s: *KanaStateVector): i64 {
+    var count = 0;
+    var i = 0;
+    while (i < s.amps.len) {
+        var p: f64 = _kana_chance(s.amps.ptr + _KANA_C * i);
+        if (p > KANA_NORM_TOLERANCE) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+# Puts ⟨a|b⟩ at `out`.
+fn kana_state_inner_product(out: *KanaComplex, a: *KanaStateVector, b: *KanaStateVector, err: *KanaError = 0): i64 {
+    if (a.amps.len != b.amps.len) { return _kana_dimension_mismatch(err, a.amps.len, b.amps.len); }
+    var x: *f64 = _kana_f64s(a.amps.ptr);
+    var y: *f64 = _kana_f64s(b.amps.ptr);
+    var re: f64 = 0.0;
+    var im: f64 = 0.0;
+    var at = 0;
+    while (at < 2 * a.amps.len) {
+        var end = at + 2048;                     # in blocks, as _kana_weight
+        if (end > 2 * a.amps.len) { end = 2 * a.amps.len; }
+        var br: f64 = 0.0;
+        var bi: f64 = 0.0;
+        while (at < end) {
+            br = br + (x[at] * y[at] + x[at + 1] * y[at + 1]);
+            bi = bi + (x[at] * y[at + 1] - x[at + 1] * y[at]);
+            at = at + 2;
+        }
+        re = re + br;
+        im = im + bi;
+    }
+    out.re = re;
+    out.im = im;
+    return KANA_ERR_NONE;
+}
+
+# Makes `out` the state |a⟩ ⊗ |b⟩, of at most KANA_MAX_QUBITS qubits.
+fn kana_state_tensor_product(out: *KanaStateVector, a: *KanaStateVector, b: *KanaStateVector,
+  err: *KanaError = 0): i64 {
+    var n = a.num_qubits + b.num_qubits;
+    if (n > KANA_MAX_QUBITS) {
+        return _kana_invalid(err, "tensor product has {i} qubits (maximum {i})", n, KANA_MAX_QUBITS);
+    }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.amps.owner);
+    if (_kana_buf_zeroed(&next, a.amps.len * b.amps.len, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    _kana_kron(next.ptr, a.amps.ptr, a.amps.len, b.amps.ptr, b.amps.len);
+    return _kana_state_take(out, &next, n);
+}
+
+# Puts the products of each of the `na` complex numbers at `a` with each of the `nb` at `b` at `out`.
+fn _kana_kron(out: *f64, a: *f64, na, b: *f64, nb): i64 {
+    var at = 0;
+    var i = 0;
+    while (i < na) {
+        var ar: f64 = a[2 * i];
+        var ai: f64 = a[2 * i + 1];
+        var j = 0;
+        while (j < 2 * nb) {
+            var br: f64 = b[j];
+            var bi: f64 = b[j + 1];
+            out[at] = ar * br - ai * bi;
+            out[at + 1] = ar * bi + ai * br;
+            at = at + 2;
+            j = j + 2;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ── measurement ─────────────────────────────────────────────────────────────────────────────────────────────────────
+# A measurement takes its randomness from the caller, a number r in [0, 1), so that it can be repeated. r is scaled by
+# the state's whole weight, so a slight drift of the norm cannot choose an outcome past the end, and an outcome with
+# no probability is never chosen.
+
+# KANA_ERR_NONE when the `n` f64s at `rs` are all in [0, 1), else the error that names the first that is not.
+fn _kana_check_random(rs: *f64, n, err: *KanaError): i64 {
+    if (n < 0) { return _kana_invalid(err, "a count must not be negative, got {i}", n); }
+    var k = 0;
+    while (k < n) {
+        var r: f64 = rs[k];
+        if ((r >= 0.0 && r < 1.0) == 0) { return _kana_invalid(err, "random value {} not in [0, 1)", r); }
+        k = k + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# The cumulative probabilities of a state: running sums, f64s, and the last outcome that has any.
+struct KanaCdf { sums: KanaBuf; last; }
+
+# The buffer inside `cdf`, which is what to drop.
+#must_use
+fn _kana_cdf_sums(cdf: *KanaCdf): *KanaBuf {
+    return cdf;
+}
+
+# Fills `cdf`, a new one, for `s`.
+fn _kana_cdf(cdf: *KanaCdf, s: *KanaStateVector, err: *KanaError): i64 {
+    cdf.last = 0;
+    kana_buf_init(_kana_cdf_sums(cdf), s.amps.owner);
+    if (_kana_buf_zeroed(_kana_cdf_sums(cdf), s.amps.len, 8) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var sums: *f64 = _kana_f64s(cdf.sums.ptr);
+    var running: f64 = 0.0;
+    var i = 0;
+    while (i < s.amps.len) {
+        var p: f64 = _kana_chance(s.amps.ptr + _KANA_C * i);
+        if (p > 0.0) { cdf.last = i; }
+        running = running + p;
+        sums[i] = running;
+        i = i + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# The outcome for r: the first whose cumulative probability is above r times the whole.
+#must_use
+fn _kana_cdf_sample(cdf: *KanaCdf, r: f64): i64 {
+    var n = cdf.sums.len;
+    if (n == 0) { return 0; }
+    var sums: *f64 = _kana_f64s(cdf.sums.ptr);
+    var target: f64 = r * sums[n - 1];
+    var low = 0;
+    var high = n;
+    while (low < high) {
+        var mid = (low + high) / 2;
+        if (sums[mid] <= target) { low = mid + 1; } else { high = mid; }
+    }
+    if (low > cdf.last) { return cdf.last; }
+    return low;
+}
+
+# Measures every qubit of `s` with the random number r in [0, 1): puts the basis state found at `outcome`, and makes
+# `out` the state after it, that basis state.
+fn kana_state_measure(outcome: *i64, out: *KanaStateVector, s: *KanaStateVector, r: f64, err: *KanaError = 0): i64 {
+    var e = _kana_check_random(&r, 1, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var target: f64 = r * _kana_weight(s.amps.ptr, s.amps.len);
+    var running: f64 = 0.0;
+    var found = 0;
+    var i = 0;
+    while (i < s.amps.len) {
+        var p: f64 = _kana_chance(s.amps.ptr + _KANA_C * i);
+        if (p > 0.0) {
+            found = i;
+            running = running + p;
+            if (target < running) { break; }
+        }
+        i = i + 1;
+    }
+    if (s.amps.len == 0) { return _kana_division_by_zero(err, "a state with no amplitude has no outcome", 0, 0); }
+    e = _kana_state_basis(out, s.num_qubits, found, err);
+    if (e == KANA_ERR_NONE) { outcome[0] = found; }
+    return e;
+}
+
+# Measures one qubit of `s` with the random number r in [0, 1): puts the bit found, 0 or 1, at `outcome`, and makes
+# `out` the state after it, in which the other qubits are as they were, given that bit.
+fn kana_state_measure_qubit(outcome: *i64, out: *KanaStateVector, s: *KanaStateVector, qubit, r: f64,
+  err: *KanaError = 0): i64 {
+    if (qubit < 0 || qubit >= s.num_qubits) { return _kana_invalid_qubit(err, qubit, s.num_qubits); }
+    var e = _kana_check_random(&r, 1, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var bit = _kana_qubit_bit(s.num_qubits, qubit);
+    var p0: f64 = 0.0;
+    var p1: f64 = 0.0;
+    var i = 0;
+    while (i < s.amps.len) {
+        var p: f64 = _kana_chance(s.amps.ptr + _KANA_C * i);
+        if ((i & bit) == 0) { p0 = p0 + p; } else { p1 = p1 + p; }
+        i = i + 1;
+    }
+    var found = r * (p0 + p1) >= p0;
+    if (found == 1 && p1 <= 0.0) { found = 0; }            # a boundary that rounding put past the only outcome
+    var chance: f64 = p0;
+    if (found == 1) { chance = p1; }
+    if (chance <= 0.0) {
+        return _kana_division_by_zero(err, "qubit {i} has no measurable outcome (zero state)", qubit, 0);
+    }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.amps.owner);
+    if (_kana_buf_zeroed(&next, s.amps.len, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var scale: f64 = 1.0 / f64_sqrt(chance);
+    var from: *f64 = _kana_f64s(s.amps.ptr);
+    var to: *f64 = _kana_f64s(next.ptr);
+    var keep = bit * found;
+    i = 0;
+    while (i < s.amps.len) {
+        if ((i & bit) == keep) {
+            to[2 * i] = from[2 * i] * scale;
+            to[2 * i + 1] = from[2 * i + 1] * scale;
+        }
+        i = i + 1;
+    }
+    outcome[0] = found;
+    return _kana_state_take(out, &next, s.num_qubits);
+}
+
+# Makes `out` the outcomes, integers, of measuring `s` afresh with each of the `n` random numbers at `rs`, f64s in
+# [0, 1). The state is not collapsed.
+fn kana_state_sample(out: *KanaBuf, s: *KanaStateVector, rs: *f64, n, err: *KanaError = 0): i64 {
+    var e = _kana_check_random(rs, n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var cdf: KanaCdf;
+    e = _kana_cdf(&cdf, s, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.owner);
+    if (_kana_buf_zeroed(&next, n, 8) != KANA_ERR_NONE) {
+        kana_buf_drop(_kana_cdf_sums(&cdf));
+        return _kana_no_memory(err);
+    }
+    var k = 0;
+    while (k < n) {
+        store64(next.ptr + 8 * k, _kana_cdf_sample(&cdf, rs[k]));
+        k = k + 1;
+    }
+    kana_buf_drop(_kana_cdf_sums(&cdf));
+    return _kana_buf_move(out, &next);
+}
+
+# ── the Bloch sphere ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# KANA_ERR_NONE for a state of one qubit, which alone has a place on the Bloch sphere.
+fn _kana_check_bloch(s: *KanaStateVector, err: *KanaError): i64 {
+    if (s.num_qubits == 1) { return KANA_ERR_NONE; }
+    return _kana_invalid(err, "Bloch sphere only for single-qubit states, got {i} qubits", s.num_qubits);
+}
+
+# Puts the polar angles of a one-qubit state at `out`: it is cos(θ/2)|0⟩ + e^(iφ) sin(θ/2)|1⟩ times a phase.
+fn kana_state_bloch_angles(out: *KanaBlochAngles, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    var e = _kana_check_bloch(s, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var p: *f64 = _kana_f64s(s.amps.ptr);
+    var ar: f64 = p[0];
+    var ai: f64 = p[1];
+    var br: f64 = p[2];
+    var bi: f64 = p[3];
+    var a: f64 = _kana_hypot(ar, ai);
+    var b: f64 = _kana_hypot(br, bi);
+    # tan(θ/2) = |β|/|α| is right everywhere, the poles included, and whatever the norm.
+    var half: f64 = _kana_atan2(b, a);
+    out.theta = 2.0 * half;
+    out.phi = 0.0;
+    if (a <= KANA_NORM_TOLERANCE || b <= KANA_NORM_TOLERANCE) { return KANA_ERR_NONE; }
+    # φ is the angle of ᾱβ.
+    var phi: f64 = _kana_atan2(ar * bi - ai * br, ar * br + ai * bi);
+    if (phi < 0.0) { phi = phi + _KANA_TAU; }
+    if (phi < _KANA_TAU) { out.phi = phi; }
+    return KANA_ERR_NONE;
+}
+
+# Puts the Bloch vector of a one-qubit state at `out`: (2 Re ᾱβ, 2 Im ᾱβ, |α|² − |β|²) over |α|² + |β|².
+fn kana_state_bloch_vector(out: *KanaBlochVector, s: *KanaStateVector, err: *KanaError = 0): i64 {
+    var e = _kana_check_bloch(s, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var p: *f64 = _kana_f64s(s.amps.ptr);
+    var ar: f64 = p[0];
+    var ai: f64 = p[1];
+    var br: f64 = p[2];
+    var bi: f64 = p[3];
+    var pa: f64 = ar * ar + ai * ai;
+    var pb: f64 = br * br + bi * bi;
+    var total: f64 = pa + pb;
+    out.x = 2.0 * (ar * br + ai * bi) / total;
+    out.y = 2.0 * (ar * bi - ai * br) / total;
+    out.z = (pa - pb) / total;
+    return KANA_ERR_NONE;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the object of a list of complex numbers and one integer: `{"<list>":[[re,im],…],"<count>":n}`. Returns
+# KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+fn _kana_json_put_numbers(out: *KanaBuf, list: cstring, b: *KanaBuf, count: cstring, n): i64 {
+    var before = out.len;
+    var e = _kana_buf_cstr(out, "{") | _kana_json_put_key(out, list) | _kana_json_put_rows(out, b.ptr, b.len, 2);
+    e = e | _kana_json_put_key(out, count) | _kana_buf_int(out, n) | _kana_buf_cstr(out, "}");
+    if (e == KANA_ERR_NONE) { return e; }
+    out.len = before;
+    return KANA_ERR_OUT_OF_MEMORY;
+}
+
+# Reads such an object from the node `v` into `b`, a new buffer, and returns its integer.
+fn _kana_json_numbers(r: *KanaJson, v, list: cstring, b: *KanaBuf, count: cstring): i64 {
+    v = _kana_json_struct(r, v, 2);
+    _kana_json_f64_array(r, _kana_json_field(r, v, 0, list), 2, b);
+    return _kana_json_int(r, _kana_json_field(r, v, 1, count), 0, _KANA_USIZE_MAX);
+}
+
+# Appends the state as JSON to `out`. Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+fn kana_state_to_json(s: *KanaStateVector, out: *KanaBuf): i64 {
+    return _kana_json_put_numbers(out, "amplitudes", _kana_state_buf(s), "num_qubits", s.num_qubits);
+}
+
+# Reads the `n` bytes at `p` as the JSON of a state into `out`. They are checked as kana_state_new checks, and the
+# number of qubits must be the amplitudes'.
+fn kana_state_from_json(out: *KanaStateVector, p, n, err: *KanaError = 0): i64 {
+    var r: KanaJson;
+    var amps: KanaBuf;
+    kana_buf_init(&amps, out.amps.owner);
+    var qubits = _kana_json_numbers(&r, _kana_json_open(&r, p, n, err), "amplitudes", &amps, "num_qubits");
+    var e = _kana_json_close(&r);
+    if (e == KANA_ERR_NONE) {
+        var read: KanaStateVector;
+        kana_state_init(&read, out.amps.owner);
+        e = kana_state_new(&read, amps.ptr, amps.len, err);
+        if (e == KANA_ERR_NONE && read.num_qubits != qubits) {
+            e = _kana_invalid(err, "num_qubits = {i} does not match {i} amplitudes", qubits, amps.len);
+        }
+        if (e == KANA_ERR_NONE) {
+            _kana_state_take(out, _kana_state_buf(&read), qubits);
+        } elif (e != KANA_ERR_OUT_OF_MEMORY) {
+            e = _kana_json_invalid(err);
+        }
+        kana_state_drop(&read);
+    }
+    kana_buf_drop(&amps);
+    return e;
+}

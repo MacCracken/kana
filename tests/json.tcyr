@@ -1,0 +1,249 @@
+# json.tcyr — every type as JSON: the bytes serde_json 1.0 writes for 1.1.1's, what it reads, and what it refuses.
+
+include "tests/library.cyr"
+
+const R = 0.7071067811865476;        # 1/√2
+
+# The C string that `write(x, out)` gives.
+fn written(write, x): cstring {
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(fncall2(write, x, &b), "written");
+    var p = c_string(&b);
+    kana_buf_drop(&b);
+    return p;
+}
+
+# Asserts that `text` is read into `x`, and written again as `want`.
+fn reads(x, read, write, text: cstring, want: cstring, name): i64 {
+    ok(fncall4(read, x, text, strlen(text), 0), name);
+    return assert_streq(written(write, x), want, name);
+}
+
+# Asserts that `text` is refused with the message `why`, and that `x` is written as before.
+fn refuses(x, read, write, text: cstring, why: cstring): i64 {
+    var err: KanaError;
+    kana_error_init(&err);
+    var before = written(write, x);
+    refused(fncall4(read, x, text, strlen(text), &err), KANA_ERR_DESERIALIZE, why);
+    assert_streq(text_of(&err), why, why);
+    assert_streq(written(write, x), before, "... and left as it was");
+    return kana_error_drop(&err);
+}
+
+# States.
+# rust src/state.rs: test_deserialize_validates
+fn states() {
+    test_group("states");
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    var read = &kana_state_from_json;
+    var write = &kana_state_to_json;
+    ok(kana_state_plus(&s), "|+⟩");
+    var plus = "{\"amplitudes\":[[0.7071067811865476,0.0],[0.7071067811865476,0.0]],\"num_qubits\":1}";
+    assert_streq(written(write, &s), plus, "|+⟩, as serde writes it");
+    reads(&s, read, write, plus, plus, "... and reads it");
+    reads(&s, read, write, " { \"num_qubits\" : 1, \"amplitudes\" : [ [0, 1] , [-0.0, 0e5] ], \"more\": null } ",
+      "{\"amplitudes\":[[0.0,1.0],[-0.0,0.0]],\"num_qubits\":1}", "in any order, and more than it has");
+    reads(&s, read, write, "[[[0,0],[1,0]],1]", "{\"amplitudes\":[[0.0,0.0],[1.0,0.0]],\"num_qubits\":1}",
+      "as a sequence");
+    refuses(&s, read, write, "{\"amplitudes\":[[1.0,0.0],[0.0,0.0]],\"num_qubits\":5}",
+      "deserialize error: invalid parameter: num_qubits = 5 does not match 2 amplitudes");
+    refuses(&s, read, write, "{\"amplitudes\":[[1.0,0.0],[1.0,0.0]],\"num_qubits\":1}",
+      "deserialize error: state vector not normalized: norm = 1.4142135623730951 (expected 1.0)");
+    refuses(&s, read, write, "{\"amplitudes\":[[1.0,0.0],[0.0,0.0],[0.0,0.0]],\"num_qubits\":1}",
+      "deserialize error: invalid parameter: dimension 3 is not a power of 2");
+    refuses(&s, read, write, "{\"amplitudes\":[[1.0,0.0],[0.0,0.0]]}", "deserialize error: num_qubits: missing");
+    refuses(&s, read, write, "{\"amplitudes\":[[1.0],[0.0,0.0]],\"num_qubits\":1}",
+      "deserialize error: amplitudes: expected an array of its length");
+    refuses(&s, read, write, "{\"amplitudes\":[[1.0,\"0\"],[0.0,0.0]],\"num_qubits\":1}",
+      "deserialize error: amplitudes: expected a number");
+    refuses(&s, read, write, "{\"amplitudes\":[[1.0,0.0],[0.0,0.0]],\"num_qubits\":-1}",
+      "deserialize error: num_qubits: the integer is out of range");
+    refuses(&s, read, write, "[1]", "deserialize error: amplitudes: expected an array of its length");
+    refuses(&s, read, write, "7", "deserialize error: expected an object with the type's fields");
+    kana_state_drop(&s);
+    return 0;
+}
+
+# Operators and density matrices, which are written alike.
+# rust src/operator.rs: test_new_validates
+fn matrices() {
+    test_group("operators and density matrices");
+    var op: KanaOperator;
+    var rho: KanaDensityMatrix;
+    kana_operator_init(&op);
+    kana_density_init(&rho);
+    ok(kana_operator_pauli_y(&op), "Y");
+    var y = "{\"elements\":[[0.0,0.0],[0.0,-1.0],[0.0,1.0],[0.0,0.0]],\"dim\":2}";
+    assert_streq(written(&kana_operator_to_json, &op), y, "Y, as serde writes it");
+    reads(&op, &kana_operator_from_json, &kana_operator_to_json, y, y, "... and reads it");
+    refuses(&op, &kana_operator_from_json, &kana_operator_to_json, "{\"elements\":[[1.0,0.0]],\"dim\":2}",
+      "deserialize error: invalid state dimension: expected 4, got 1");
+    refuses(&op, &kana_operator_from_json, &kana_operator_to_json, "{\"elements\":[],\"dim\":0}",
+      "deserialize error: invalid parameter: operator dimension must be > 0");
+    refuses(&op, &kana_operator_from_json, &kana_operator_to_json, "{\"elements\":[],\"dim\":8589934592}",
+      "deserialize error: invalid parameter: operator dimension 8589934592 overflows");
+    ok(kana_tomography_single_qubit(&rho, 0.5, 0.25, 0.0), "a qubit");
+    var r = "{\"elements\":[[0.5,0.0],[0.25,-0.125],[0.25,0.125],[0.5,0.0]],\"dim\":2}";
+    assert_streq(written(&kana_density_to_json, &rho), r, "a density matrix, as serde writes it");
+    reads(&rho, &kana_density_from_json, &kana_density_to_json, r, r, "... and reads it");
+    refuses(&rho, &kana_density_from_json, &kana_density_to_json, "{\"elements\":[[1.0,0.0]],\"dim\":2}",
+      "deserialize error: invalid state dimension: expected 4, got 1");
+    kana_operator_drop(&op);
+    kana_density_drop(&rho);
+    return 0;
+}
+
+# Channels and Hamiltonians.
+fn processes() {
+    test_group("channels and Hamiltonians");
+    var ch: KanaNoiseChannel;
+    var h: KanaHamiltonian;
+    var op: KanaOperator;
+    kana_channel_init(&ch);
+    kana_hamiltonian_init(&h);
+    kana_operator_init(&op);
+    ok(kana_channel_phase_damping(&ch, 1.0), "full dephasing");
+    var c = "{\"kraus_ops\":[[[1.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0]],[[0.0,0.0],[0.0,0.0],[0.0,0.0],[1.0,0.0]]],"
+        + "\"dim\":2}";
+    var read = &kana_channel_from_json;
+    var write = &kana_channel_to_json;
+    assert_streq(written(write, &ch), c, "a channel, as serde writes it");
+    reads(&ch, read, write, c, c, "... and reads it");
+    refuses(&ch, read, write, "{\"kraus_ops\":[[[1.0,0.0]]],\"dim\":2}",
+      "deserialize error: invalid state dimension: expected 4, got 1");
+    refuses(&ch, read, write, "{\"kraus_ops\":[[[0.5,0.0],[0.0,0.0],[0.0,0.0],[0.5,0.0]]],\"dim\":2}",
+      "deserialize error: invalid parameter: Kraus operators not trace-preserving: Σ E†E[0,0] = (0.250000, 0.000000),"
+      + " expected (1, 0)");
+    # Two operators whose lengths only add up to what they should.
+    refuses(&ch, read, write, "{\"kraus_ops\":[[[1.0,0.0],[0.0,0.0],[0.0,0.0],[1.0,0.0],[0.0,0.0]],"
+      + "[[0.0,0.0],[0.0,0.0],[0.0,0.0]]],\"dim\":2}",
+      "deserialize error: invalid state dimension: expected 4, got 5");
+    ok(kana_operator_pauli_z(&op), "Z");
+    ok(kana_hamiltonian_new(&h, &op), "an energy");
+    var closed = "{\"operator\":" + "{\"elements\":[[1.0,0.0],[0.0,0.0],[0.0,0.0],[-1.0,0.0]],\"dim\":2}"
+        + ",\"dissipators\":[]}";
+    assert_streq(written(&kana_hamiltonian_to_json, &h), closed, "a closed system, as serde writes it");
+    ok(kana_hamiltonian_add_dissipator(&h, 0.1, &op), "opened");
+    var open = "{\"operator\":" + "{\"elements\":[[1.0,0.0],[0.0,0.0],[0.0,0.0],[-1.0,0.0]],\"dim\":2}"
+        + ",\"dissipators\":[[0.1," + "{\"elements\":[[1.0,0.0],[0.0,0.0],[0.0,0.0],[-1.0,0.0]],\"dim\":2}" + "]]}";
+    assert_streq(written(&kana_hamiltonian_to_json, &h), open, "an open one");
+    reads(&h, &kana_hamiltonian_from_json, &kana_hamiltonian_to_json, open, open, "... and reads it");
+    refuses(&h, &kana_hamiltonian_from_json, &kana_hamiltonian_to_json, "{\"operator\":{\"elements\":[],\"dim\":1},"
+      + "\"dissipators\":[]}", "deserialize error: invalid state dimension: expected 1, got 0");
+    refuses(&h, &kana_hamiltonian_from_json, &kana_hamiltonian_to_json,
+      "{\"operator\":{\"elements\":[[1,0]],\"dim\":1},"
+      + "\"dissipators\":[[0.5]]}", "deserialize error: dissipators: expected an array of its length");
+    kana_channel_drop(&ch);
+    kana_hamiltonian_drop(&h);
+    kana_operator_drop(&op);
+    return 0;
+}
+
+# Circuits, which lose their operators.
+# rust src/circuit.rs: test_circuit_deserialize_validates_targets, test_qasm_unsupported_and_deserialized
+fn circuits() {
+    test_group("circuits and gates");
+    var c: KanaCircuit;
+    var g: KanaGate;
+    kana_circuit_init(&c, 2);
+    kana_gate_init(&g);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_cnot(&c, 0, 1);
+    kana_circuit_rx(&c, 1, 0.3);
+    kana_circuit_measure(&c, 1);
+    var text = "{\"num_qubits\":2,\"gates\":[{\"name\":\"H\",\"targets\":[0]},{\"name\":\"CNOT\",\"targets\":[0,1]},"
+        + "{\"name\":\"Rx\",\"targets\":[1]},{\"name\":\"M\",\"targets\":[1]}]}";
+    var read = &kana_circuit_from_json;
+    var write = &kana_circuit_to_json;
+    assert_streq(written(write, &c), text, "a circuit, as serde writes it");
+    reads(&c, read, write, text, text, "... and reads it");
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(kana_circuit_to_qasm(&c, &b), "as OpenQASM");
+    assert_streq(c_string(&b), "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\ncreg c[1];\nh q[0];\n"
+      + "cx q[0], q[1];\n"
+      + "// unsupported: Rx q[1]\nmeasure q[1] -> c[0];\n", "the gates whose names say all");
+    kana_buf_drop(&b);
+    var s: KanaStateVector;
+    var err: KanaError;
+    kana_state_init(&s);
+    kana_error_init(&err);
+    refused(kana_circuit_execute(&s, &c, &err), KANA_ERR_INVALID_PARAMETER, "but it cannot be run");
+    assert_streq(text_of(&err),
+      "invalid parameter: gate 'H' has no operator (deserialized circuits cannot be executed directly)", "... says so");
+    kana_error_drop(&err);
+    refuses(&c, read, write, "{\"num_qubits\":2,\"gates\":[{\"name\":\"H\",\"targets\":[5]}]}",
+      "deserialize error: invalid qubit index: 5 (system has 2 qubits)");
+    refuses(&c, read, write, "{\"num_qubits\":2,\"gates\":[{\"name\":\"M\",\"targets\":[0,1]}]}",
+      "deserialize error: invalid parameter: gate 'M' has 2 targets");
+    refuses(&c, read, write, "{\"num_qubits\":2,\"gates\":[{\"name\":\"CNOT\",\"targets\":[1,1]}]}",
+      "deserialize error: invalid parameter: 2-qubit gate targets must be distinct");
+    refuses(&c, read, write, "{\"num_qubits\":2,\"gates\":[{\"name\":\"X\",\"targets\":[]}]}",
+      "deserialize error: invalid parameter: gate 'X' has 0 targets");
+    refuses(&c, read, write, "{\"num_qubits\":9,\"gates\":[{\"name\":\"X\",\"targets\":[0,1,2,3]}]}",
+      "deserialize error: invalid parameter: gate 'X' has 4 targets");
+    refuses(&c, read, write, "{\"num_qubits\":2,\"gates\":[{\"targets\":[0]}]}", "deserialize error: name: missing");
+    var m = "{\"num_qubits\":2,\"gates\":[{\"name\":\"M\",\"targets\":[1]}]}";
+    reads(&c, read, write, m, m, "a measurement alone");
+    ok(kana_circuit_execute(&s, &c), "... can be run");
+    kana_state_drop(&s);
+    var odd = "{\"name\":\"a \\\"\\\\\\n\\u0001é⟩\",\"targets\":[7,8]}";
+    reads(&g, &kana_gate_from_json, &kana_gate_to_json, odd, odd, "a gate with a name of every kind");
+    refuses(&g, &kana_gate_from_json, &kana_gate_to_json, "{\"name\":\"G\",\"targets\":[1,2,3,4]}",
+      "deserialize error: invalid parameter: gate 'G' has 4 targets");
+    kana_gate_drop(&g);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# Memory that runs out at any point of a read or a write is said so, and leaves things as they were.
+fn starved() {
+    test_group("no memory");
+    var h: KanaHamiltonian;
+    var c: KanaCircuit;
+    var text = "{\"operator\":{\"elements\":[[1.0,0.0]],\"dim\":1},"
+        + "\"dissipators\":[[0.1,{\"elements\":[[1.0,0.0]],\"dim\":1}]]}";
+    var grants = 0;
+    var e = KANA_ERR_OUT_OF_MEMORY;
+    while (e == KANA_ERR_OUT_OF_MEMORY && grants < 50) {
+        kana_hamiltonian_init(&h, fail_after_n_allocs(grants));
+        e = kana_hamiltonian_from_json(&h, text, strlen(text));
+        if (e != KANA_ERR_NONE) { assert_eq(kana_hamiltonian_dim(&h), 0, "a Hamiltonian that cannot be read"); }
+        grants = grants + 1;
+    }
+    ok(e, "until there is enough");
+    kana_hamiltonian_drop(&h);
+    text = "{\"num_qubits\":2,\"gates\":[{\"name\":\"H\",\"targets\":[0]},{\"name\":\"CNOT\",\"targets\":[0,1]}]}";
+    grants = 0;
+    e = KANA_ERR_OUT_OF_MEMORY;
+    while (e == KANA_ERR_OUT_OF_MEMORY && grants < 50) {
+        kana_circuit_init(&c, 0, fail_after_n_allocs(grants));
+        e = kana_circuit_from_json(&c, text, strlen(text));
+        if (e != KANA_ERR_NONE) { assert_eq(kana_circuit_num_gates(&c), 0, "a circuit that cannot be read"); }
+        grants = grants + 1;
+    }
+    ok(e, "until there is enough");
+    var b: KanaBuf;
+    kana_buf_init(&b, fail_after_n_allocs(1));
+    refused(kana_circuit_to_json(&c, &b), KANA_ERR_OUT_OF_MEMORY, "one that cannot be written");
+    assert_eq(b.len, 0, "... is not begun");
+    kana_buf_drop(&b);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    states();
+    matrices();
+    processes();
+    circuits();
+    starved();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

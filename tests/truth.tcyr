@@ -1,0 +1,428 @@
+# truth.tcyr — the truth gate: every row of tests/golden/truth.tsv, a call of the library beside its exact value.
+#
+# scripts/oracle/gen.py writes the corpus, and says what a row is and where its bound comes from. A row passes when the
+# length of the error of what the library gives is within it. The suite ends with the worst row of each function, as a
+# part of its bound, and with a digest of every bit the library gave, which must be the same on every target.
+
+include "tests/library.cyr"
+
+const ROOM = 160;                    # integers, inputs or outputs a row may have
+
+var ints: i64[ROOM];
+var xs: f64[ROOM];
+var want: f64[ROOM];
+var got: f64[ROOM];
+var int_count = 0;
+var x_count = 0;
+var want_count = 0;
+var got_count = 0;
+
+var names: i64[64];                  # the functions met, with their rows and worst parts of a bound
+var rows: i64[64];
+var worst: f64[64];
+var known = 0;
+var digest = 1469598103934665603;    # FNV-1a, 64 bits
+
+# One hex digit's value, or -1.
+fn digit(c): i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return -1;
+}
+
+# The end of the field at p: the next tab or line's end.
+fn field_end(p): i64 {
+    while (load8(p) != 9 && load8(p) != 10 && load8(p) != 0) { p = p + 1; }
+    return p;
+}
+
+# Reads the 16-digit words from p to `end` into `to`. Returns how many, or -1 when they are not that.
+fn read_floats(p, end, to: *f64): i64 {
+    var n = 0;
+    while (p < end) {
+        var bits = 0;
+        var k = 0;
+        while (k < 16) {
+            var d = digit(load8(p + k));
+            if (d < 0 || n >= ROOM) { return -1; }
+            bits = (bits << 4) | d;
+            k = k + 1;
+        }
+        store64(to + n, bits);
+        n = n + 1;
+        p = p + 17;
+    }
+    return n;
+}
+
+# Reads the integers from p to `end` into `ints`. Returns how many; `-` is none.
+fn read_ints(p, end): i64 {
+    if (load8(p) == 45) { return 0; }
+    var n = 0;
+    while (p < end) {
+        var v = 0;
+        while (p < end && load8(p) != 32) {
+            v = 10 * v + load8(p) - 48;
+            p = p + 1;
+        }
+        if (n >= ROOM) { return -1; }
+        ints[n] = v;
+        n = n + 1;
+        p = p + 1;
+    }
+    return n;
+}
+
+# Puts `n` f64s at `p` down as what the library gave.
+fn gave(p: *f64, n): i64 {
+    var k = 0;
+    while (k < n) {
+        got[got_count] = p[k];
+        got_count = got_count + 1;
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Puts one f64 down.
+fn gave_one(x: f64): i64 {
+    return gave(&x, 1);
+}
+
+# 1 when the function's name is `s`.
+fn is(name, s: cstring): i64 {
+    return strlen(s) == strlen(name) && memeq(name, s, strlen(s)) == 1;
+}
+
+# Input number k on, as f64s.
+fn input(k): *f64 {
+    return &xs + 8 * k;
+}
+
+# Calls a function of one or two density matrices. Returns 0 for a name that is none, 1 when it ran, or -1 when the
+# library refused.
+fn of_matrices(name): i64 {
+    var rho: KanaDensityMatrix;
+    var sigma: KanaDensityMatrix;
+    var b: KanaBuf;
+    var x: f64 = 0.0;
+    kana_density_init(&rho);
+    kana_density_init(&sigma);
+    kana_buf_init(&b);
+    var n = ints[0];
+    var m = n;
+    if (int_count == 2) { m = n * ints[1]; }
+    var size = 2 * m * m;
+    var e = kana_density_new(&rho, m, &xs, m * m);
+    var ran = 1;
+    if (x_count == 2 * size) { e = e | kana_density_new(&sigma, m, input(size), m * m); }
+    if (is(name, "eigenvalues") == 1) {
+        e = e | kana_density_hermitian_eigenvalues(&b, &rho);
+        gave(b.ptr, b.len);
+    } elif (is(name, "entropy") == 1) {
+        e = e | kana_density_von_neumann_entropy(&x, &rho);
+        gave_one(x);
+    } elif (is(name, "fidelity") == 1) {
+        e = e | kana_state_fidelity(&x, &rho, &sigma);
+        gave_one(x);
+    } elif (is(name, "trace_distance") == 1) {
+        e = e | kana_trace_distance(&x, &rho, &sigma);
+        gave_one(x);
+    } elif (is(name, "negativity") == 1) {
+        e = e | kana_negativity(&x, &rho, n, ints[1]);
+        gave_one(x);
+    } elif (is(name, "log_negativity") == 1) {
+        e = e | kana_log_negativity(&x, &rho, n, ints[1]);
+        gave_one(x);
+    } elif (is(name, "mutual_information") == 1) {
+        e = e | kana_mutual_information(&x, &rho, n, ints[1]);
+        gave_one(x);
+    } else {
+        ran = 0;
+    }
+    kana_density_drop(&rho);
+    kana_density_drop(&sigma);
+    kana_buf_drop(&b);
+    if (ran == 1 && e != KANA_ERR_NONE) { return -1; }
+    return ran;
+}
+
+# The same for a function of amplitudes.
+fn of_states(name): i64 {
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var b: KanaBuf;
+    var z: KanaComplex;
+    kana_state_init(&s);
+    kana_state_init(&t);
+    kana_buf_init(&b);
+    var e = KANA_ERR_NONE;
+    var ran = 1;
+    if (is(name, "schmidt") == 1) {
+        e = kana_schmidt_decomposition(&b, &xs, x_count / 2, ints[0], ints[1]);
+        gave(b.ptr, b.len);
+    } elif (is(name, "concurrence") == 1) {
+        gave_one(kana_concurrence_pure(&xs, 4));
+    } elif (is(name, "bloch_vector") == 1) {
+        var v: KanaBlochVector;
+        e = kana_state_new(&s, &xs, 2) | kana_state_bloch_vector(&v, &s);
+        gave(&v, 3);
+    } elif (is(name, "bloch_angles") == 1) {
+        var a: KanaBlochAngles;
+        e = kana_state_new(&s, &xs, 2) | kana_state_bloch_angles(&a, &s);
+        gave(&a, 2);
+    } elif (is(name, "inner") == 1) {
+        e = kana_state_new(&s, &xs, ints[0]) | kana_state_new(&t, input(2 * ints[0]), ints[0]);
+        e = e | kana_state_inner_product(&z, &s, &t);
+        gave(&z, 2);
+    } elif (is(name, "collapsed") == 1) {
+        var bit: i64[1];
+        e = kana_state_new(&s, &xs, x_count / 2);
+        # The random number that finds the bit wanted: the first for 0, and the last for 1.
+        var r: f64 = 0.0;
+        if (ints[2] == 1) { r = 0.9999999999999999; }
+        e = e | kana_state_measure_qubit(&bit, &t, &s, ints[1], r);
+        if (bit[0] != ints[2]) { e = KANA_ERR_INVALID_PARAMETER; }
+        gave(kana_state_amplitudes(&t), x_count);
+    } elif (is(name, "fourier") == 1) {
+        var c: KanaCircuit;
+        kana_circuit_init(&c);
+        e = kana_state_new(&s, &xs, x_count / 2) | kana_circuit_qft(&c, ints[0]) | kana_circuit_execute_on(&t, &c, &s);
+        gave(kana_state_amplitudes(&t), x_count);
+        kana_circuit_drop(&c);
+    } elif (is(name, "circuit") == 1) {
+        e = run_gates(&s);
+        gave(kana_state_amplitudes(&s), 2 << ints[0]);
+    } else {
+        ran = 0;
+    }
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    kana_buf_drop(&b);
+    if (ran == 1 && e != KANA_ERR_NONE) { return -1; }
+    return ran;
+}
+
+# Runs the row's gates, four integers and an angle each, on |0…0⟩.
+fn run_gates(s: *KanaStateVector): i64 {
+    var c: KanaCircuit;
+    var u: KanaOperator;
+    var e = kana_circuit_init(&c, ints[0]);
+    kana_operator_init(&u);
+    var k = 0;
+    while (k < x_count) {
+        var kind = ints[4 * k + 1];
+        var p = ints[4 * k + 2];
+        var q = ints[4 * k + 3];
+        if (kind == 0) { e = e | kana_circuit_hadamard(&c, p); }
+        if (kind == 1) { e = e | kana_circuit_rx(&c, p, xs[k]); }
+        if (kind == 2) { e = e | kana_circuit_ry(&c, p, xs[k]); }
+        if (kind == 3) { e = e | kana_circuit_rz(&c, p, xs[k]); }
+        if (kind == 4) { e = e | kana_circuit_cnot(&c, p, q); }
+        if (kind == 5) { e = e | kana_operator_ry(&u, xs[k]) | kana_circuit_controlled_u(&c, p, q, &u); }
+        if (kind == 6) { e = e | kana_circuit_toffoli(&c, p, q, ints[4 * k + 4]); }
+        k = k + 1;
+    }
+    e = e | kana_circuit_execute(s, &c);
+    kana_operator_drop(&u);
+    kana_circuit_drop(&c);
+    return e;
+}
+
+# The same for a function of operators.
+fn of_operators(name): i64 {
+    var u: KanaOperator;
+    var v: KanaOperator;
+    var rho: KanaDensityMatrix;
+    var h: KanaHamiltonian;
+    var ch: KanaNoiseChannel;
+    kana_operator_init(&u);
+    kana_operator_init(&v);
+    kana_density_init(&rho);
+    kana_hamiltonian_init(&h);
+    kana_channel_init(&ch);
+    var n = ints[0];
+    var size = 2 * n * n;
+    var e = KANA_ERR_NONE;
+    var ran = 1;
+    if (is(name, "rotation") == 1) {
+        if (n == 0) { e = kana_operator_rx(&u, xs[0]); }
+        if (n == 1) { e = kana_operator_ry(&u, xs[0]); }
+        if (n == 2) { e = kana_operator_rz(&u, xs[0]); }
+        gave(kana_operator_elements(&u), 8);
+    } elif (is(name, "from_zyz") == 1) {
+        e = kana_operator_from_zyz(&u, xs[0], xs[1], xs[2], xs[3]);
+        gave(kana_operator_elements(&u), 8);
+    } elif (is(name, "zyz") == 1) {
+        var a: KanaZyz;
+        e = kana_operator_new(&u, 2, &xs, 4) | kana_operator_zyz_decomposition(&a, &u);
+        e = e | kana_operator_from_zyz(&u, a.global_phase, a.beta, a.gamma, a.delta);
+        gave(kana_operator_elements(&u), 8);
+    } elif (is(name, "kak") == 1) {
+        var k: KanaKak;
+        e = kana_operator_new(&u, 4, &xs, 16) | kana_operator_kak_decomposition(&k, &u);
+        gave(&k, 3);
+    } elif (is(name, "formation") == 1) {
+        gave_one(kana_entanglement_of_formation(xs[0]));
+    } elif (is(name, "evolution") == 1) {
+        e = kana_operator_new(&u, n, &xs, n * n) | kana_hamiltonian_new(&h, &u);
+        e = e | kana_hamiltonian_evolution_operator(&u, &h, xs[size]);
+        gave(kana_operator_elements(&u), size);
+    } elif (is(name, "lindblad") == 1) {
+        e = kana_operator_new(&u, n, &xs, n * n) | kana_hamiltonian_new(&h, &u);
+        e = e | kana_operator_new(&v, n, input(size), n * n) | kana_hamiltonian_add_dissipator(&h, xs[3 * size], &v);
+        e = e | kana_density_new(&rho, n, input(2 * size), n * n);
+        e = e | kana_hamiltonian_evolve_density(&rho, &h, &rho, xs[3 * size + 1], ints[1]);
+        gave(kana_density_elements(&rho), size);
+    } elif (is(name, "channel") == 1) {
+        if (n == 0) { e = kana_channel_depolarizing(&ch, xs[0]); }
+        if (n == 1) { e = kana_channel_amplitude_damping(&ch, xs[0]); }
+        if (n == 2) { e = kana_channel_phase_damping(&ch, xs[0]); }
+        e = e | kana_density_new(&rho, 2, input(1), 4) | kana_channel_apply(&rho, &ch, &rho);
+        gave(kana_density_elements(&rho), 8);
+    } elif (is(name, "expectation") == 1) {
+        var z: KanaComplex;
+        e = kana_operator_new(&u, n, &xs, n * n) | kana_density_new(&rho, n, input(size), n * n);
+        e = e | kana_expectation_value(&z, &u, &rho);
+        gave(&z, 2);
+    } else {
+        ran = 0;
+    }
+    kana_operator_drop(&u);
+    kana_operator_drop(&v);
+    kana_density_drop(&rho);
+    kana_hamiltonian_drop(&h);
+    kana_channel_drop(&ch);
+    if (ran == 1 && e != KANA_ERR_NONE) { return -1; }
+    return ran;
+}
+
+# The number of the function `name`, which is kept when it is new.
+fn number_of(name): i64 {
+    var k = 0;
+    while (k < known) {
+        if (is(name, names[k]) == 1) { return k; }
+        k = k + 1;
+    }
+    var p = alloc(strlen(name) + 1);
+    memcpy(p, name, strlen(name) + 1);
+    names[known] = p;
+    rows[known] = 0;
+    worst[known] = 0.0;
+    known = known + 1;
+    return known - 1;
+}
+
+# Takes the row at `p`, whose line ends at `end`. Returns 1 when it passes.
+fn take(p, end, line): i64 {
+    var q = field_end(p);
+    store8(q, 0);
+    var name = p;
+    p = q + 1;
+    q = field_end(p);
+    int_count = read_ints(p, q);
+    p = q + 1;
+    q = field_end(p);
+    x_count = read_floats(p, q, &xs);
+    p = q + 1;
+    q = field_end(p);
+    want_count = read_floats(p, q, &want);
+    var bound: f64[1];
+    if (int_count < 0 || x_count < 0 || want_count <= 0 || read_floats(q + 1, end, &bound) != 1) {
+        return said(name, line, "is no row");
+    }
+    got_count = 0;
+    var ran = of_matrices_if(name);
+    if (ran == 0) { ran = of_states(name); }
+    if (ran == 0) { ran = of_operators(name); }
+    if (ran == 0) { return said(name, line, "is a function this suite does not call"); }
+    if (ran < 0) { return said(name, line, "was refused by the library"); }
+    while (is(name, "schmidt") == 1 && got_count < want_count) { gave_one(0.0); }       # those that are 0 are left out
+    if (got_count != want_count) { return said(name, line, "has another number of outputs"); }
+    var off: f64 = 0.0;
+    var k = 0;
+    while (k < got_count) {
+        var d: f64 = got[k] - want[k];
+        if (is(name, "bloch_angles") == 1 && k == 1) {          # just below a turn and just above 0 are near
+            if (d > 3.0) { d = d - 6.283185307179586; }
+            if (d < -3.0) { d = d + 6.283185307179586; }
+        }
+        d = d / bound[0];                        # first, or the square of a tiny error would be 0
+        off = off + d * d;
+        digest = (digest ^ load64(&got + 8 * k)) * 1099511628211;
+        k = k + 1;
+    }
+    var part: f64 = f64_sqrt(off);
+    var f = number_of(name);
+    rows[f] = rows[f] + 1;
+    if (part > worst[f]) { worst[f] = part; }
+    if (part <= 1.0) { return 1; }
+    return said(name, line, "is past its bound");
+}
+
+# of_matrices for the functions that take them; the rest have inputs that are none.
+fn of_matrices_if(name): i64 {
+    if (is(name, "eigenvalues") + is(name, "entropy") + is(name, "fidelity") + is(name, "trace_distance") == 0
+      && is(name, "negativity") + is(name, "log_negativity") + is(name, "mutual_information") == 0) {
+        return 0;
+    }
+    return of_matrices(name);
+}
+
+# Says what is wrong with a row. Returns 0.
+fn said(name, line, what: cstring): i64 {
+    print("truth.tsv:", 10);
+    print_num(line);
+    print(": ", 2);
+    print(name, strlen(name));
+    print(" ", 1);
+    println(what);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    test_group("the truth gate");
+    var size: i64[1];
+    var text = file_read_whole_max("tests/golden/truth.tsv", 67108864, &size);
+    if (text == 0) {
+        println("no tests/golden/truth.tsv: write it with python3 -I -B scripts/oracle/gen.py --write .");
+        assert(0 == 1, "the corpus is there");
+        return finish(live);
+    }
+    var passed = 0;
+    var total = 0;
+    var line = 1;
+    var p = text;
+    var end = text + size[0];
+    while (p < end) {
+        var q = p;
+        while (q < end && load8(q) != 10) { q = q + 1; }
+        if (load8(p) != 35 && q > p) {
+            total = total + 1;
+            passed = passed + take(p, q, line);
+        }
+        p = q + 1;
+        line = line + 1;
+    }
+    var f = 0;
+    while (f < known) {
+        print(names[f], strlen(names[f]));
+        print(": ", 2);
+        print_num(rows[f]);
+        print(" rows, worst ", 13);
+        fmt_float(worst[f], 3);
+        println(" of the bound");
+        f = f + 1;
+    }
+    print("digest ", 7);
+    fmt_hex(digest);
+    println("");
+    assert_gt(total, 1000, "more than a thousand rows");
+    assert_eq(passed, total, "every row is within its bound");
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1,0 +1,627 @@
+# linalg.cyr — the dense complex linear algebra that the operators, the density matrices and the dynamics share.
+# spec: linalg.rs
+#
+# A complex number is two f64s, the real part first. A matrix is its rows one after another, n × n of them. A matrix is
+# passed as a `*f64`: entry (i, j) is at 2 (i n + j).
+
+# A complex number.
+struct KanaComplex { re: f64; im: f64; }
+
+# A raw address as that of f64s.
+#must_use
+fn _kana_f64s(p): *f64 {
+    return p;
+}
+
+# Makes the n × n matrix at `m` the identity.
+fn _kana_set_identity(m: *f64, n): i64 {
+    memset(m, 0, _KANA_C * n * n);
+    var i = 0;
+    while (i < n) {
+        m[2 * (i * n + i)] = 1.0;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# out = A B. `out` is neither operand. A row of B and one of `out` are read in order, and a zero entry of A, common in
+# gates and density matrices, is passed over.
+fn _kana_matmul(a: *f64, b: *f64, n, out: *f64): i64 {
+    memset(out, 0, _KANA_C * n * n);
+    var width = 2 * n;
+    var i = 0;
+    while (i < n) {
+        var row: *f64 = out + width * i;
+        var from: *f64 = a + width * i;
+        var k = 0;
+        while (k < n) {
+            var ar: f64 = from[2 * k];
+            var ai: f64 = from[2 * k + 1];
+            if (ar != 0.0 || ai != 0.0) {
+                var right: *f64 = b + width * k;
+                var j = 0;
+                while (j < width) {
+                    var br: f64 = right[j];
+                    var bi: f64 = right[j + 1];
+                    row[j] = row[j] + (ar * br - ai * bi);
+                    row[j + 1] = row[j + 1] + (ar * bi + ai * br);
+                    j = j + 2;
+                }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# out += A B†. `out` is neither operand. B† is never formed, and a zero entry of B, of which a collapse or a Kraus
+# operator has many, is passed over.
+fn _kana_matmul_dagger_add(a: *f64, b: *f64, n, out: *f64): i64 {
+    var width = 2 * n;
+    var end: *f64 = a + width * n;
+    var j = 0;
+    while (j < n) {
+        var k = 0;
+        while (k < n) {
+            var br: f64 = b[2 * (j * n + k)];
+            var bi: f64 = b[2 * (j * n + k) + 1];
+            if (br != 0.0 || bi != 0.0) {
+                var x: *f64 = a + 2 * k;             # column k of A, to column j of `out`
+                var to: *f64 = out + 2 * j;
+                while (x < end) {
+                    var xr: f64 = x[0];
+                    var xi: f64 = x[1];
+                    to[0] = to[0] + (xr * br + xi * bi);
+                    to[1] = to[1] + (xi * br - xr * bi);
+                    x = x + width;
+                    to = to + width;
+                }
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+# out = A†. `out` is not A.
+fn _kana_dagger(a: *f64, n, out: *f64): i64 {
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            var from = 2 * (i * n + j);
+            var to = 2 * (j * n + i);
+            out[to] = a[from];
+            out[to + 1] = -a[from + 1];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The farthest an entry of A†A is from the identity's, or an infinity when A is not finite, so that a caller compares
+# with one `>`.
+#must_use
+fn _kana_unitarity_deviation(a: *f64, n): f64 {
+    var worst: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            var re: f64 = 0.0;
+            var im: f64 = 0.0;
+            var k = 0;
+            while (k < n) {
+                var xr: f64 = a[2 * (k * n + i)];
+                var xi: f64 = a[2 * (k * n + i) + 1];
+                var yr: f64 = a[2 * (k * n + j)];
+                var yi: f64 = a[2 * (k * n + j) + 1];
+                re = re + (xr * yr + xi * yi);
+                im = im + (xr * yi - xi * yr);
+                k = k + 1;
+            }
+            if (i == j) { re = re - 1.0; }
+            var dev: f64 = _kana_hypot(re, im);
+            if (f64_is_finite(dev) == 0) { return F64_INFINITY; }
+            if (dev > worst) { worst = dev; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return worst;
+}
+
+# Puts the determinant of the 4 × 4 matrix `a` at `out`, by elimination with partial pivoting.
+fn _kana_determinant4(out: *KanaComplex, a: *f64): i64 {
+    var m: f64[32];
+    memcpy(&m, a, 4 * 4 * _KANA_C);
+    return _kana_eliminate(out, &m, 4);
+}
+
+# Puts the determinant of the n × n matrix `m`, which it overwrites, at `out`.
+fn _kana_eliminate(out: *KanaComplex, m: *f64, n): i64 {
+    var dr: f64 = 1.0;
+    var di: f64 = 0.0;
+    var col = 0;
+    while (col < n) {
+        var pivot = col;
+        var best: f64 = _kana_hypot(m[2 * (col * n + col)], m[2 * (col * n + col) + 1]);
+        var row = col + 1;
+        while (row < n) {
+            var v: f64 = _kana_hypot(m[2 * (row * n + col)], m[2 * (row * n + col) + 1]);
+            if (v > best) {
+                best = v;
+                pivot = row;
+            }
+            row = row + 1;
+        }
+        if (best == 0.0) {
+            out.re = 0.0;
+            out.im = 0.0;
+            return 0;
+        }
+        var k = 0;
+        if (pivot != col) {
+            while (k < 2 * n) {
+                var held: f64 = m[2 * col * n + k];
+                m[2 * col * n + k] = m[2 * pivot * n + k];
+                m[2 * pivot * n + k] = held;
+                k = k + 1;
+            }
+            dr = -dr;
+            di = -di;
+        }
+        var pr: f64 = m[2 * (col * n + col)];
+        var pi: f64 = m[2 * (col * n + col) + 1];
+        var tr: f64 = dr * pr - di * pi;
+        di = dr * pi + di * pr;
+        dr = tr;
+        var size: f64 = pr * pr + pi * pi;
+        var ir: f64 = pr / size;
+        var ii: f64 = -pi / size;
+        row = col + 1;
+        while (row < n) {
+            var xr: f64 = m[2 * (row * n + col)];
+            var xi: f64 = m[2 * (row * n + col) + 1];
+            var fr: f64 = xr * ir - xi * ii;
+            var fi: f64 = xr * ii + xi * ir;
+            k = col;
+            while (k < n && (fr != 0.0 || fi != 0.0)) {
+                var ur: f64 = m[2 * (col * n + k)];
+                var ui: f64 = m[2 * (col * n + k) + 1];
+                var at = 2 * (row * n + k);
+                m[at] = m[at] - (fr * ur - fi * ui);
+                m[at + 1] = m[at + 1] - (fr * ui + fi * ur);
+                k = k + 1;
+            }
+            row = row + 1;
+        }
+        col = col + 1;
+    }
+    out.re = dr;
+    out.im = di;
+    return 0;
+}
+
+# ── eigenvalues ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The eigen-decomposition of a Hermitian matrix: its eigenvalues, f64s from the largest down, and, when they were asked
+# for, its eigenvectors, the columns of an n × n matrix in the same order.
+struct KanaEigen { values: KanaBuf; vectors: KanaBuf; }
+
+# Makes `eig` a new decomposition that holds nothing.
+fn _kana_eigen_init(eig: *KanaEigen, owner): i64 {
+    kana_buf_init(_kana_eigen_values(eig), owner);
+    return kana_buf_init(_kana_eigen_vectors(eig), owner);
+}
+
+# Frees what `eig` holds.
+fn _kana_eigen_drop(eig: *KanaEigen): i64 {
+    kana_buf_drop(_kana_eigen_values(eig));
+    return kana_buf_drop(_kana_eigen_vectors(eig));
+}
+
+# The eigenvalues' buffer inside `eig`.
+#must_use
+fn _kana_eigen_values(eig: *KanaEigen): *KanaBuf {
+    return eig;
+}
+
+# The eigenvectors' buffer inside `eig`.
+#must_use
+fn _kana_eigen_vectors(eig: *KanaEigen): *KanaBuf {
+    var p = eig;
+    return p + offsetof(KanaEigen, vectors);
+}
+
+# Fills `eig`, a new decomposition, with the eigenvalues of the Hermitian part of the n × n matrix `a`, and with its
+# eigenvectors when `vectors` is 1, by the cyclic complex Jacobi method.
+#
+# Each rotation first takes the phase off the pivot and then applies a real rotation, so the iteration stays in the
+# n × n complex space. The sweeps stop when what is left off the diagonal is at most ε‖A‖_F, which by Weyl's inequality
+# bounds every eigenvalue's error by as much. A matrix that is not finite has NaN eigenvalues. Returns KANA_ERR_NONE, or
+# KANA_ERR_OUT_OF_MEMORY.
+#must_use
+fn _kana_hermitian_eigen(eig: *KanaEigen, a: *f64, n, vectors): i64 {
+    if (n <= 0) { return KANA_ERR_NONE; }
+    var vals: *KanaBuf = _kana_eigen_values(eig);
+    if (_kana_buf_zeroed(vals, n, 8) != KANA_ERR_NONE) { return KANA_ERR_OUT_OF_MEMORY; }
+    var out: *f64 = _kana_f64s(vals.ptr);
+
+    # The largest entry scales the rest to at most 1, so that ‖A‖_F cannot overflow.
+    var amax: f64 = 0.0;
+    var finite = 1;
+    var k = 0;
+    while (k < 2 * n * n) {
+        var size: f64 = f64_abs(a[k]);
+        if (f64_is_finite(size) == 0) { finite = 0; }
+        if (size > amax) { amax = size; }
+        k = k + 1;
+    }
+    if (finite == 1 && n <= 2 && vectors == 0) { return _kana_small_eigenvalues(out, a, n, amax); }
+
+    var work: KanaBuf;                          # the matrix, and after it the eigenvectors in the order found
+    kana_buf_init(&work, eig.values.owner);
+    var vecs: *KanaBuf = _kana_eigen_vectors(eig);
+    var e = _kana_buf_zeroed(&work, n * n * (1 + vectors), _KANA_C);
+    if (vectors == 1) { e = e | _kana_buf_zeroed(vecs, n * n, _KANA_C); }
+    if (e != KANA_ERR_NONE) {
+        kana_buf_drop(&work);
+        _kana_eigen_drop(eig);
+        return KANA_ERR_OUT_OF_MEMORY;
+    }
+    var m: *f64 = _kana_f64s(work.ptr);
+    var v: *f64 = m + 2 * n * n;
+    if (finite == 0) {
+        k = 0;
+        while (k < n) { out[k] = F64_NAN; k = k + 1; }
+        k = 0;
+        while (k < 2 * vecs.len) { store64(vecs.ptr + 8 * k, F64_NAN); k = k + 1; }
+        return kana_buf_drop(&work);
+    }
+    if (vectors == 1) { _kana_set_identity(v, n); } else { v = _kana_f64s(0); }
+    _kana_jacobi(m, v, a, n, amax);
+
+    # From the largest down, equal ones in the order found: an insertion sort, n² beside the sweeps' n³.
+    var i = 0;
+    while (i < n) {
+        var x: f64 = m[2 * (i * n + i)];
+        if (amax > 0.0) { x = x * amax; }
+        var at = i;
+        while (at > 0 && f64_total_cmp(x, out[at - 1]) > 0) {
+            out[at] = out[at - 1];
+            at = at - 1;
+        }
+        out[at] = x;
+        if (vectors == 1) { _kana_insert_column(_kana_f64s(vecs.ptr), v, n, i, at); }
+        i = i + 1;
+    }
+    return kana_buf_drop(&work);
+}
+
+# Puts column i of `v` in at column `at` of `to`, whose columns from there to i - 1 move one on.
+fn _kana_insert_column(to: *f64, v: *f64, n, i, at): i64 {
+    var row = 0;
+    while (row < n) {
+        var line: *f64 = to + 2 * row * n;
+        var j = i;
+        while (j > at) {
+            line[2 * j] = line[2 * j - 2];
+            line[2 * j + 1] = line[2 * j - 1];
+            j = j - 1;
+        }
+        line[2 * at] = v[2 * (row * n + i)];
+        line[2 * at + 1] = v[2 * (row * n + i) + 1];
+        row = row + 1;
+    }
+    return 0;
+}
+
+# The eigenvalues of the Hermitian part of a 1 × 1 or 2 × 2 matrix, whose largest entry is `amax`, in closed form.
+#
+# The one farther from 0 is (p + q)/2 ± √(((p − q)/2)² + |b|²). The other by the same formula would be a difference of
+# nearly equal numbers when it is small, as a nearly pure state's is: it is the determinant over the first.
+fn _kana_small_eigenvalues(out: *f64, a: *f64, n, amax: f64): i64 {
+    if (n == 1) {
+        out[0] = a[0];
+        return KANA_ERR_NONE;
+    }
+    # Entries whose squares would overflow or vanish are brought near 1 by a power of two, which rounds nothing.
+    var up: f64 = 1.0;
+    var down: f64 = 1.0;
+    if (amax > _KANA_SCALE_TOP) {
+        up = _kana_half_pow(600);
+        down = 1.0 / up;
+    } elif (amax < 1.0 / _KANA_SCALE_TOP) {
+        down = _kana_half_pow(600);
+        up = 1.0 / down;
+    }
+    var p: f64 = a[0] * up;
+    var q: f64 = a[6] * up;
+    var b: f64 = _kana_hypot(0.5 * (a[2] * up + a[4] * up), 0.5 * (a[3] * up - a[5] * up));
+    var high: f64 = _kana_max(p, q);
+    var low: f64 = p;
+    if (p >= q) { low = q; }
+    if (b != 0.0) {
+        var mean: f64 = 0.5 * (p + q);
+        var r: f64 = _kana_hypot(0.5 * (p - q), b);
+        var det: f64 = p * q - b * b;
+        if (mean >= 0.0) {
+            high = mean + r;
+            low = det / high;
+        } else {
+            low = mean - r;
+            high = det / low;
+        }
+        if (low > high) { low = high; }
+    }
+    out[0] = high * down;
+    out[1] = low * down;
+    return KANA_ERR_NONE;
+}
+
+# Makes `m` the Hermitian part of `a` over `amax`, and rotates it until it is diagonal. The rotations are also applied
+# to the columns of `v`, unless it is 0.
+fn _kana_jacobi(m: *f64, v: *f64, a: *f64, n, amax: f64): i64 {
+    var inv: f64 = 1.0;
+    if (amax > 0.0) { inv = 1.0 / amax; }
+    var frob: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        var d: f64 = a[2 * (i * n + i)] * inv;
+        m[2 * (i * n + i)] = d;
+        m[2 * (i * n + i) + 1] = 0.0;
+        frob = frob + d * d;
+        var j = i + 1;
+        while (j < n) {
+            var up = 2 * (i * n + j);
+            var down = 2 * (j * n + i);
+            var re: f64 = 0.5 * (a[up] * inv + a[down] * inv);
+            var im: f64 = 0.5 * (a[up + 1] * inv - a[down + 1] * inv);
+            m[up] = re;
+            m[up + 1] = im;
+            m[down] = re;
+            m[down + 1] = -im;
+            frob = frob + 2.0 * (re * re + im * im);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    frob = f64_sqrt(frob);
+    var stop: f64 = _KANA_EPSILON * frob;
+    var skip: f64 = stop / f64_from(n);
+    var sweep = 0;
+    while (sweep < _KANA_MAX_SWEEPS) {
+        if (_kana_off_diagonal(m, n) <= stop) { return 0; }
+        var p = 0;
+        while (p < n - 1) {
+            var q = p + 1;
+            while (q < n) {
+                _kana_rotate(m, v, n, p, q, skip);
+                q = q + 1;
+            }
+            p = p + 1;
+        }
+        sweep = sweep + 1;
+    }
+    return 0;
+}
+
+# The Frobenius norm of what a Hermitian matrix has off its diagonal.
+#must_use
+fn _kana_off_diagonal(m: *f64, n): f64 {
+    var off: f64 = 0.0;
+    var p = 0;
+    while (p < n) {
+        var q = p + 1;
+        while (q < n) {
+            var re: f64 = m[2 * (p * n + q)];
+            var im: f64 = m[2 * (p * n + q) + 1];
+            off = off + 2.0 * (re * re + im * im);
+            q = q + 1;
+        }
+        p = p + 1;
+    }
+    return f64_sqrt(off);
+}
+
+# The tangent, the smaller in size, of the Jacobi rotation whose cotangent of twice the angle is theta; 1 at 0.
+#must_use
+fn _kana_rotation_tangent(theta: f64): f64 {
+    var size: f64 = f64_abs(theta);
+    if (size > _KANA_THETA_MAX) { return 0.5 / theta; }
+    var t: f64 = 1.0 / (size + f64_sqrt(theta * theta + 1.0));
+    return _kana_copysign(t, theta);
+}
+
+# One complex Jacobi rotation, which makes entries (p, q) and (q, p) of `m` zero. One no larger than `skip` is left.
+fn _kana_rotate(m: *f64, v: *f64, n, p, q, skip: f64): i64 {
+    var br: f64 = m[2 * (p * n + q)];
+    var bi: f64 = m[2 * (p * n + q) + 1];
+    var b2: f64 = br * br + bi * bi;
+    if (b2 <= skip * skip || b2 == 0.0) { return 0; }
+    var b: f64 = f64_sqrt(b2);
+    var er: f64 = br / b;                        # column q is multiplied by e^(−iφ), which makes the pivot real
+    var ei: f64 = -bi / b;
+    var app: f64 = m[2 * (p * n + p)];
+    var aqq: f64 = m[2 * (q * n + q)];
+    var t: f64 = _kana_rotation_tangent((aqq - app) / (2.0 * b));
+    var c: f64 = 1.0 / f64_sqrt(t * t + 1.0);
+    var s: f64 = t * c;
+    var r = 0;
+    while (r < n) {
+        if (r != p && r != q) {
+            var at = 2 * (r * n + p);
+            var to = 2 * (r * n + q);
+            var xr: f64 = m[at];
+            var xi: f64 = m[at + 1];
+            var zr: f64 = m[to];
+            var zi: f64 = m[to + 1];
+            var yr: f64 = zr * er - zi * ei;
+            var yi: f64 = zr * ei + zi * er;
+            var pr: f64 = c * xr - s * yr;
+            var pi: f64 = c * xi - s * yi;
+            var qr: f64 = s * xr + c * yr;
+            var qi: f64 = s * xi + c * yi;
+            m[at] = pr;
+            m[at + 1] = pi;
+            m[to] = qr;
+            m[to + 1] = qi;
+            m[2 * (p * n + r)] = pr;
+            m[2 * (p * n + r) + 1] = -pi;
+            m[2 * (q * n + r)] = qr;
+            m[2 * (q * n + r) + 1] = -qi;
+        }
+        r = r + 1;
+    }
+    m[2 * (p * n + p)] = app - t * b;
+    m[2 * (q * n + q)] = aqq + t * b;
+    m[2 * (p * n + q)] = 0.0;
+    m[2 * (p * n + q) + 1] = 0.0;
+    m[2 * (q * n + p)] = 0.0;
+    m[2 * (q * n + p) + 1] = 0.0;
+    if (v == 0) { return 0; }
+    r = 0;
+    while (r < n) {
+        var vp = 2 * (r * n + p);
+        var vq = 2 * (r * n + q);
+        var ur: f64 = v[vp];
+        var ui: f64 = v[vp + 1];
+        var wr: f64 = v[vq] * er - v[vq + 1] * ei;
+        var wi: f64 = v[vq] * ei + v[vq + 1] * er;
+        v[vp] = c * ur - s * wr;
+        v[vp + 1] = c * ui - s * wi;
+        v[vq] = s * ur + c * wr;
+        v[vq + 1] = s * ui + c * wi;
+        r = r + 1;
+    }
+    return 0;
+}
+
+# out = V diag(w) V†, V the n × n eigenvectors `v`, w the n f64s at `w`: a function of the Hermitian matrix they came
+# from, w being the function of its eigenvalues.
+fn _kana_hermitian_function(out: *f64, v: *f64, w: *f64, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var j = i;
+        while (j < n) {
+            var re: f64 = 0.0;
+            var im: f64 = 0.0;
+            var k = 0;
+            while (k < n) {
+                var f: f64 = w[k];
+                if (f != 0.0) {
+                    var xr: f64 = v[2 * (i * n + k)];
+                    var xi: f64 = v[2 * (i * n + k) + 1];
+                    var yr: f64 = v[2 * (j * n + k)];
+                    var yi: f64 = v[2 * (j * n + k) + 1];
+                    re = re + f * (xr * yr + xi * yi);
+                    im = im + f * (xi * yr - xr * yi);
+                }
+                k = k + 1;
+            }
+            out[2 * (i * n + j)] = re;
+            out[2 * (i * n + j) + 1] = im;
+            out[2 * (j * n + i)] = re;
+            out[2 * (j * n + i) + 1] = -im;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ── singular values ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The sum of the squares of `count` f64s.
+#must_use
+fn _kana_sum_squares(p: *f64, count): f64 {
+    var sum: f64 = 0.0;
+    var k = 0;
+    while (k < count) {
+        var x: f64 = p[k];
+        sum = sum + x * x;
+        k = k + 1;
+    }
+    return sum;
+}
+
+# Fills `sv` with the singular values of the `rows` × `cols` complex matrix `m`, from the largest down, by one-sided
+# (Hestenes) Jacobi on its rows, and overwrites `m`. Returns how many sweeps it took. With fewer rows than columns it is
+# fastest.
+#
+# Pairs of rows are rotated until they are orthogonal to working precision; their norms are then the singular values.
+# Unlike the square roots of the eigenvalues of M M†, each is right to about ε‖M‖, so one that is 0 comes out near that
+# and not near √ε‖M‖. Two rows count as orthogonal when their product is at its own rounding level, or when both are at
+# the matrix's.
+fn _kana_singular_values(sv: *f64, m: *f64, rows, cols): i64 {
+    var width = 2 * cols;
+    var level: f64 = f64_from(cols) * _KANA_EPSILON;
+    var least: f64 = _KANA_EPSILON * _KANA_EPSILON * _kana_sum_squares(m, rows * width);
+    var sweeps = 0;
+    var rotated = 1;
+    while (sweeps < _KANA_MAX_SWEEPS && rotated == 1) {
+        sweeps = sweeps + 1;
+        rotated = 0;
+        var i = 0;
+        while (i < rows) {
+            var j = i + 1;
+            while (j < rows) {
+                rotated = rotated | _kana_rotate_rows(m + width * i, m + width * j, width, level, least);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    var r = 0;
+    while (r < rows) {
+        var x: f64 = f64_sqrt(_kana_sum_squares(m + width * r, width));
+        var at = r;
+        while (at > 0 && f64_total_cmp(x, sv[at - 1]) > 0) {
+            sv[at] = sv[at - 1];
+            at = at - 1;
+        }
+        sv[at] = x;
+        r = r + 1;
+    }
+    return sweeps;
+}
+
+# Makes the rows `x` and `y`, of `width` f64s each, orthogonal. Returns 0, with both as they were, when they are.
+fn _kana_rotate_rows(x: *f64, y: *f64, width, level: f64, least: f64): i64 {
+    var alpha: f64 = _kana_sum_squares(x, width);
+    var beta: f64 = _kana_sum_squares(y, width);
+    var gr: f64 = 0.0;
+    var gi: f64 = 0.0;
+    var k = 0;
+    while (k < width) {
+        gr = gr + (x[k] * y[k] + x[k + 1] * y[k + 1]);
+        gi = gi + (x[k + 1] * y[k] - x[k] * y[k + 1]);
+        k = k + 2;
+    }
+    var g: f64 = _kana_hypot(gr, gi);
+    if (g == 0.0 || g <= level * f64_sqrt(alpha * beta) || g <= least) { return 0; }
+    var t: f64 = _kana_rotation_tangent((beta - alpha) / (2.0 * g));
+    var c: f64 = 1.0 / f64_sqrt(t * t + 1.0);
+    var s: f64 = t * c;
+    var pr: f64 = gr / g;
+    var pi: f64 = gi / g;
+    k = 0;
+    while (k < width) {
+        var xr: f64 = x[k];
+        var xi: f64 = x[k + 1];
+        var zr: f64 = y[k];
+        var zi: f64 = y[k + 1];
+        var yr: f64 = pr * zr - pi * zi;
+        var yi: f64 = pr * zi + pi * zr;
+        x[k] = c * xr - s * yr;
+        x[k + 1] = c * xi - s * yi;
+        y[k] = s * xr + c * yr;
+        y[k + 1] = s * xi + c * yi;
+        k = k + 2;
+    }
+    return 1;
+}

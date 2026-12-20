@@ -1,0 +1,129 @@
+# logging.tcyr — KANA_LOG's lists, the events that errors are, and spans that close, with -D KANA_LOGGING's code
+# compiled.
+
+#define KANA_LOGGING
+
+include "tests/library.cyr"
+
+# What sakshi has been given since the last call, a C string.
+fn logged(): cstring {
+    var p = alloc(65537);
+    var n = sakshi_ring_read_raw(p, 65536);
+    store8(p + n, 0);
+    while (n > 0) {                              # the records' heads have NULs in them
+        n = n - 1;
+        if (load8(p + n) == 0) { store8(p + n, 32); }
+    }
+    sakshi_ring_clear();
+    return p;
+}
+
+# The level a list asks for.
+# rust src/logging.rs: init_does_not_panic
+fn lists() {
+    test_group("KANA_LOG");
+    assert_eq(_kana_log_list("debug", 5, 0), SK_DEBUG, "debug");
+    assert_eq(_kana_log_list("WARN,kana=trace", 15, 0), SK_TRACE, "kana's own wins");
+    assert_eq(_kana_log_list("kana", 4, 0), SK_TRACE, "kana alone is trace");
+    assert_eq(_kana_log_list("kanaX=debug", 11, 0), -1, "kanaX is not kana");
+    assert_eq(_kana_log_list("", 0, 0), 0, "nothing is off");
+    assert_eq(_kana_log_list("hyper=debug", 11, 0), -1, "another library's is not understood");
+    assert_eq(_kana_log_list("verbose", 7, 1), SK_ERROR, "a default that is not understood is error");
+    var level = kana_log_init();
+    assert_eq(kana_log_init_with_level("trace"), level, "the first call decides");
+    assert_eq(kana_log_init(), level, "and any number may follow");
+    return 0;
+}
+
+# Each error is a warning that names what it is.
+fn events() {
+    test_group("events");
+    sakshi_output_buffer();
+    sakshi_set_level(SK_WARN);
+    sakshi_ring_clear();
+    var s: KanaStateVector;
+    kana_state_init(&s);
+    var a: *f64 = floats(4);
+    a[0] = 0.5;
+    refused(kana_state_new(&s, a, 2), KANA_ERR_NOT_NORMALIZED, "a norm of 1/2");
+    assert_eq(has(logged(), "kana: state vector not normalized norm=0.5"), 1, "is logged");
+    refused(kana_state_zero(&s, 99), KANA_ERR_INVALID_PARAMETER, "99 qubits");
+    assert_eq(has(logged(), "kana: invalid parameter reason=num_qubits must be 1..=28, got 99"), 1, "are logged");
+    sakshi_set_level(SK_ERROR);
+    refused(kana_state_zero(&s, 99), KANA_ERR_INVALID_PARAMETER, "99 again");
+    assert_eq(strlen(logged()), 0, "below the level nothing is");
+    kana_state_drop(&s);
+    return 0;
+}
+
+# A span is open while its function runs, and closed on every way out of it.
+fn spans() {
+    test_group("spans");
+    sakshi_set_level(SK_TRACE);
+    sakshi_ring_clear();
+    var c: KanaCircuit;
+    var o: KanaCircuit;
+    var s: KanaStateVector;
+    var b: KanaBuf;
+    kana_circuit_init(&c);
+    kana_circuit_init(&o);
+    kana_state_init(&s);
+    kana_buf_init(&b);
+    ok(kana_circuit_qft(&c, 3), "a circuit");
+    ok(kana_circuit_optimize(&o, &c), "optimized");
+    ok(kana_circuit_execute(&s, &o), "run");
+    ok(kana_circuit_to_qasm(&o, &b), "written");
+    var text = logged();
+    assert_eq(has(text, "kana::circuit::optimize"), 1, "optimize's");
+    assert_eq(has(text, "kana::circuit::execute_on"), 1, "execute_on's");
+    assert_eq(has(text, "kana::circuit::to_qasm"), 1, "to_qasm's");
+    var u: KanaOperator;
+    var k: KanaKak;
+    kana_operator_init(&u);
+    ok(kana_operator_cnot(&u), "a CNOT");
+    ok(kana_operator_kak_decomposition(&k, &u), "its KAK");
+    ok(kana_operator_hadamard(&u), "an H");
+    refused(kana_operator_kak_decomposition(&k, &u), KANA_ERR_DIMENSION_MISMATCH, "has none");
+    assert_eq(has(logged(), "kana::operator::kak_decomposition"), 1, "kak's");
+    var rho: KanaDensityMatrix;
+    var f: f64 = 0.0;
+    kana_density_init(&rho);
+    ok(kana_tomography_single_qubit(&rho, 0.1, 0.2, 0.3), "a qubit");
+    ok(kana_density_hermitian_eigenvalues(&b, &rho), "its eigenvalues");
+    ok(kana_state_fidelity(&f, &rho, &rho), "its fidelity");
+    ok(kana_schmidt_decomposition(&b, kana_state_amplitudes(&s), 8, 2, 4), "Schmidt coefficients");
+    var h: KanaHamiltonian;
+    kana_hamiltonian_init(&h);
+    ok(kana_hamiltonian_new(&h, &u), "an energy");
+    ok(kana_hamiltonian_evolution_operator(&u, &h, 0.1), "over a time");
+    ok(kana_hamiltonian_evolve_density(&rho, &h, &rho, 0.1, 2), "... of a mixed state");
+    refused(kana_hamiltonian_evolve_density(&rho, &h, &rho, 0.1, 0), KANA_ERR_INVALID_PARAMETER, "... in no step");
+    text = logged();
+    assert_eq(has(text, "kana::entanglement::hermitian_eigenvalues"), 1, "hermitian_eigenvalues's");
+    assert_eq(has(text, "kana::entanglement::state_fidelity"), 1, "state_fidelity's");
+    assert_eq(has(text, "kana::entanglement::schmidt_decomposition"), 1, "schmidt_decomposition's");
+    assert_eq(has(text, "kana::dynamics::evolution_operator"), 1, "evolution_operator's");
+    assert_eq(has(text, "kana::dynamics::evolve_density"), 1, "evolve_density's");
+    assert_eq(sakshi_span_depth(), 0, "and every one is closed");
+    sakshi_set_level(SK_ERROR);
+    kana_circuit_drop(&c);
+    kana_circuit_drop(&o);
+    kana_state_drop(&s);
+    kana_buf_drop(&b);
+    kana_operator_drop(&u);
+    kana_density_drop(&rho);
+    kana_hamiltonian_drop(&h);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    lists();
+    events();
+    spans();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

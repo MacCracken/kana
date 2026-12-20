@@ -10,11 +10,14 @@ workflow, coding standards, and review process.
 git clone https://github.com/MacCracken/kana.git
 cd kana
 
-# Ensure you have the correct toolchain (see rust-toolchain.toml)
-rustup show
+# The toolchain is pinned in cyrius.cyml; `cyrius version` must say the same
+cyrius deps
 
-# Run the full local CI suite
-make check
+# The truth gate's corpus, once: Python 3 and libmpfr, some three minutes
+python3 -I -B scripts/oracle/gen.py --corpus .
+
+# Everything that CI runs: needs qemu-aarch64, wine and rsync
+bash scripts/gates.sh
 ```
 
 ## Pull Request Process
@@ -25,38 +28,23 @@ make check
    test.
 4. **Run CI locally** before pushing:
    ```bash
-   make check        # fmt + clippy + test + audit
+   bash scripts/gates.sh
    ```
 5. **Open a PR** against `main` with a clear description of the change.
 6. **Address review feedback** — maintainers may request changes before merging.
 
 ## Code Style
 
-- Follow `rustfmt` defaults (enforced by CI).
-- Zero clippy warnings (`cargo clippy --all-features --all-targets -- -D warnings`).
-- Public API items must have doc comments.
-- Use `#[inline]` on small, hot-path functions.
-- Use `#[non_exhaustive]` on public enums.
-- Physics functions must document units in their doc comments.
+- `cyrius fmt`, with `cyrius lint` and `cyrius doc --check` silent: every function has a comment that says what it gives.
+- The rules for Cyrius code are in [CLAUDE.md](CLAUDE.md), and why things are as they are in [`docs/adr/`](docs/adr/).
+- Physics functions say their units and conventions in their comments.
 
 ## Testing Requirements
 
-- All public API changes must include unit tests.
-- Integration tests go in `tests/`.
-- Benchmarks go in `benches/` and should be run before/after performance-sensitive
-  changes.
-- Target: maintain or improve code coverage on every PR.
-
-```bash
-# Run tests
-cargo test --all-features
-
-# Run benchmarks
-make bench
-
-# Generate coverage report
-make coverage
-```
+- A change of the public API has tests, and a bug fix a test that fails without it: [the testing guide](docs/guides/testing.md).
+- A numeric function has its exact value in `scripts/oracle/gen.py`. An expected value is never what a run printed.
+- Benches are in `tests/*.bcyr`, and are run before and after a change that is for speed, alone: `bash scripts/bench-history.sh`.
+- `cyrius distlib --all` after a change in `src/`: the bundles in `dist/` are committed.
 
 ## Commit Messages
 

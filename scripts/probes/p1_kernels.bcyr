@@ -1,0 +1,205 @@
+# p1_kernels.bcyr — P1: which form the gate kernels take. The single-qubit kernel of 1.1.1 in three forms, timed on a
+# 16-qubit register and compared bit for bit: scalar f64s, one amplitude in an f64v2, and two in an f64v4.
+
+const N = 65536;
+var a_scalar = 0;
+var a_two = 0;
+var a_four = 0;
+var gate: f64[8];
+
+# (lo, hi) as a vector.
+#inline
+fn pair(lo, hi): f64v2 {
+    var v: f64v2;
+    store64(&v, lo);
+    store64(&v + 8, hi);
+    return v;
+}
+
+# Four lanes as a vector.
+#inline
+fn quad(a, b, c, d): f64v4 {
+    var v: f64v4;
+    store64(&v, a);
+    store64(&v + 8, b);
+    store64(&v + 16, c);
+    store64(&v + 24, d);
+    return v;
+}
+
+# The kernel over two lanes of `count` amplitudes, scalar.
+fn lanes_scalar(lo: *f64, hi: *f64, count, m: *f64): i64 {
+    var ar: f64 = m[0]; var ai: f64 = m[1]; var br: f64 = m[2]; var bi: f64 = m[3];
+    var cr: f64 = m[4]; var ci: f64 = m[5]; var dr: f64 = m[6]; var di: f64 = m[7];
+    var k = 0;
+    var end = 2 * count;
+    while (k < end) {
+        var xr: f64 = lo[k];
+        var xi: f64 = lo[k + 1];
+        var yr: f64 = hi[k];
+        var yi: f64 = hi[k + 1];
+        lo[k] = ar * xr - ai * xi + br * yr - bi * yi;
+        lo[k + 1] = ar * xi + ai * xr + br * yi + bi * yr;
+        hi[k] = cr * xr - ci * xi + dr * yr - di * yi;
+        hi[k + 1] = cr * xi + ci * xr + dr * yi + di * yr;
+        k = k + 2;
+    }
+    return 0;
+}
+
+# The same, one amplitude a vector.
+fn lanes_two(lo, hi, count, m: *f64): i64 {
+    var ar: f64v2 = pair(m[0], m[0]);
+    var ai: f64v2 = pair(-m[1], m[1]);
+    var br: f64v2 = pair(m[2], m[2]);
+    var bi: f64v2 = pair(-m[3], m[3]);
+    var cr: f64v2 = pair(m[4], m[4]);
+    var ci: f64v2 = pair(-m[5], m[5]);
+    var dr: f64v2 = pair(m[6], m[6]);
+    var di: f64v2 = pair(-m[7], m[7]);
+    var end = lo + 16 * count;
+    while (lo < end) {
+        var x: f64v2 = pair(load64(lo), load64(lo + 8));
+        var xs: f64v2 = pair(load64(lo + 8), load64(lo));
+        var y: f64v2 = pair(load64(hi), load64(hi + 8));
+        var ys: f64v2 = pair(load64(hi + 8), load64(hi));
+        var s: f64v2;
+        var t: f64v2;
+        f64v_mul(&s, &ar, &x, 2);
+        f64v_mul(&t, &ai, &xs, 2);
+        f64v_add(&s, &s, &t, 2);
+        f64v_mul(&t, &br, &y, 2);
+        f64v_add(&s, &s, &t, 2);
+        f64v_mul(&t, &bi, &ys, 2);
+        f64v_add(&s, &s, &t, 2);
+        store64(lo, load64(&s));
+        store64(lo + 8, load64(&s + 8));
+        f64v_mul(&s, &cr, &x, 2);
+        f64v_mul(&t, &ci, &xs, 2);
+        f64v_add(&s, &s, &t, 2);
+        f64v_mul(&t, &dr, &y, 2);
+        f64v_add(&s, &s, &t, 2);
+        f64v_mul(&t, &di, &ys, 2);
+        f64v_add(&s, &s, &t, 2);
+        store64(hi, load64(&s));
+        store64(hi + 8, load64(&s + 8));
+        lo = lo + 16;
+        hi = hi + 16;
+    }
+    return 0;
+}
+
+# The same, two amplitudes a vector; `count` is even.
+fn lanes_four(lo: *f64v4, hi: *f64v4, count, m: *f64): i64 {
+    var ar: f64v4 = quad(m[0], m[0], m[0], m[0]);
+    var ai: f64v4 = quad(-m[1], m[1], -m[1], m[1]);
+    var br: f64v4 = quad(m[2], m[2], m[2], m[2]);
+    var bi: f64v4 = quad(-m[3], m[3], -m[3], m[3]);
+    var cr: f64v4 = quad(m[4], m[4], m[4], m[4]);
+    var ci: f64v4 = quad(-m[5], m[5], -m[5], m[5]);
+    var dr: f64v4 = quad(m[6], m[6], m[6], m[6]);
+    var di: f64v4 = quad(-m[7], m[7], -m[7], m[7]);
+    var p = lo;
+    var q = hi;
+    var end = p + 16 * count;
+    while (p < end) {
+        var x: f64v4 = *lo;
+        var y: f64v4 = *hi;
+        var xs: f64v4 = quad(load64(p + 8), load64(p), load64(p + 24), load64(p + 16));
+        var ys: f64v4 = quad(load64(q + 8), load64(q), load64(q + 24), load64(q + 16));
+        var s: f64v4;
+        var t: f64v4;
+        f64v_mul(&s, &ar, &x, 4);
+        f64v_mul(&t, &ai, &xs, 4);
+        f64v_add(&s, &s, &t, 4);
+        f64v_mul(&t, &br, &y, 4);
+        f64v_add(&s, &s, &t, 4);
+        f64v_mul(&t, &bi, &ys, 4);
+        f64v_add(&s, &s, &t, 4);
+        *lo = s;
+        f64v_mul(&s, &cr, &x, 4);
+        f64v_mul(&t, &ci, &xs, 4);
+        f64v_add(&s, &s, &t, 4);
+        f64v_mul(&t, &dr, &y, 4);
+        f64v_add(&s, &s, &t, 4);
+        f64v_mul(&t, &di, &ys, 4);
+        f64v_add(&s, &s, &t, 4);
+        *hi = s;
+        lo = lo + 1;
+        hi = hi + 1;
+        p = p + 32;
+        q = q + 32;
+    }
+    return 0;
+}
+
+# The gate on the qubit with mask `bit`, by form.
+fn apply(form, amps, bit): i64 {
+    var at = amps;
+    var end = amps + 16 * N;
+    while (at < end) {
+        if (form == 0) { lanes_scalar(at, at + 16 * bit, bit, &gate); }
+        if (form == 1) { lanes_two(at, at + 16 * bit, bit, &gate); }
+        if (form == 2) { lanes_four(at, at + 16 * bit, bit, &gate); }
+        at = at + 32 * bit;
+    }
+    return 0;
+}
+
+# Times 40 gates of one form on one mask.
+fn measure(name, form, amps, bit): i64 {
+    var b = bench_new(name);
+    var w = 0;
+    while (w < 10) {
+        bench_batch_start(b);
+        var i = 0;
+        while (i < 4) { apply(form, amps, bit); i = i + 1; }
+        bench_batch_stop(b, 4);
+        w = w + 1;
+    }
+    bench_report(b);
+    return 0;
+}
+
+# Compares the forms bit for bit, then times each.
+fn main(): i64 {
+    alloc_init();
+    a_scalar = alloc(16 * N);
+    a_two = alloc(16 * N);
+    a_four = alloc(16 * N);
+    # A unitary with no zero part: e^(0.3i) Rz(0.7) Ry(1.1) Rz(0.4), to the digits written.
+    gate[0] = 0.8277; gate[1] = -0.2094; gate[2] = -0.5110; gate[3] = -0.1035;
+    gate[4] = 0.4686; gate[5] = 0.2291; gate[6] = 0.5588; gate[7] = 0.6454;
+    var k = 0;
+    while (k < 2 * N) {
+        var v: f64 = f64_from((k * 7919) % 10007) / 1000003.0 - 0.005;
+        store64(a_scalar + 8 * k, v);
+        store64(a_two + 8 * k, v);
+        store64(a_four + 8 * k, v);
+        k = k + 1;
+    }
+    apply(0, a_scalar, 64); apply(1, a_two, 64); apply(2, a_four, 64);
+    apply(0, a_scalar, 2); apply(1, a_two, 2); apply(2, a_four, 2);
+    apply(0, a_scalar, 32768); apply(1, a_two, 32768); apply(2, a_four, 32768);
+    var differ = 0;
+    k = 0;
+    while (k < 2 * N) {
+        if (load64(a_scalar + 8 * k) != load64(a_two + 8 * k)) { differ = differ + 1; }
+        if (load64(a_scalar + 8 * k) != load64(a_four + 8 * k)) { differ = differ + 1; }
+        k = k + 1;
+    }
+    print_num(differ);
+    println(" words differ between the forms");
+    measure("scalar, mask 1", 0, a_scalar, 1);
+    measure("f64v2,  mask 1", 1, a_two, 1);
+    measure("scalar, mask 64", 0, a_scalar, 64);
+    measure("f64v2,  mask 64", 1, a_two, 64);
+    measure("f64v4,  mask 64", 2, a_four, 64);
+    measure("scalar, mask 32768", 0, a_scalar, 32768);
+    measure("f64v2,  mask 32768", 1, a_two, 32768);
+    measure("f64v4,  mask 32768", 2, a_four, 32768);
+    return differ != 0;
+}
+
+var r = main();
+sys_exit_group(r);

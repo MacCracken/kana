@@ -1,0 +1,6 @@
+a copy is refused: invalid parameter: qubit 0 was already consumed by another gate
+q0: ─H──●──●──
+q1: ────X──│──
+q2: ───────X──
+P(000) = 0.5000
+P(111) = 0.5000

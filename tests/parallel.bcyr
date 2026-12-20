@@ -1,0 +1,99 @@
+# parallel.bcyr — the twins of 1.1.1's benches of parallel.rs, on 18 qubits, and where threads begin to pay: one gate
+# on one thread and on all of them, by the size of the register. _KANA_PARALLEL_QUBITS is set from the second part.
+
+#define KANA_PARALLEL
+
+include "tests/library.cyr"
+include "src/parallel.cyr"
+
+var sink = 0;
+
+# Times `rounds` windows of `calls` gates on a register of n qubits: on threads when `threads` is 1.
+fn gate(name, n, k, t0, t1, t2, threads, calls): i64 {
+    var s: KanaStateVector;
+    var op: KanaOperator;
+    kana_state_init(&s);
+    kana_operator_init(&op);
+    kana_state_zero(&s, n);
+    if (k == 1) { kana_operator_hadamard(&op); }
+    if (k == 2) { kana_operator_cnot(&op); }
+    if (k == 3) { kana_operator_toffoli(&op); }
+    var t: i64[3];
+    t[0] = t0;
+    t[1] = t1;
+    t[2] = t2;
+    var b = bench_new(name);
+    var w = 0;
+    while (w < 15) {
+        var i = 0;
+        bench_batch_start(b);
+        while (i < calls) {
+            if (threads == 1) {
+                _kana_apply_gate_on_threads(kana_state_amplitudes(&s), n, &t, k, kana_operator_elements(&op));
+            } else {
+                _kana_apply_gate(kana_state_amplitudes(&s), n, &t, k, kana_operator_elements(&op));
+            }
+            i = i + 1;
+        }
+        bench_batch_stop(b, calls);
+        w = w + 1;
+    }
+    bench_report(b);
+    kana_operator_drop(&op);
+    return kana_state_drop(&s);
+}
+
+# Times 10,000 samples of a register of 18 qubits.
+fn samples(): i64 {
+    var s: KanaStateVector;
+    var c: KanaCircuit;
+    var out: KanaBuf;
+    kana_state_init(&s);
+    kana_circuit_init(&c, 18);
+    kana_buf_init(&out);
+    var q = 0;
+    while (q < 18) { kana_circuit_hadamard(&c, q); q = q + 1; }
+    kana_circuit_execute(&s, &c);
+    var rs: *f64 = floats(10000);
+    var k = 0;
+    while (k < 10000) { rs[k] = (f64_from(k) + 0.5) / 10000.0; k = k + 1; }
+    var b = bench_new("parallel/sample_par_18q_10000");
+    var w = 0;
+    while (w < 15) {
+        bench_batch_start(b);
+        sink = sink + kana_sample_par(&out, &s, rs, 10000);
+        bench_batch_stop(b, 1);
+        w = w + 1;
+    }
+    bench_report(b);
+    kana_buf_drop(&out);
+    kana_circuit_drop(&c);
+    return kana_state_drop(&s);
+}
+
+# Runs the benches.
+fn main(): i64 {
+    alloc_init();
+    print_num(kana_parallel_threads());
+    println(" threads");
+    gate("parallel/apply_1q_par_18q_low", 18, 1, 17, 0, 0, 1, 4);
+    gate("parallel/apply_1q_par_18q_high", 18, 1, 0, 0, 0, 1, 4);
+    gate("parallel/apply_2q_par_18q", 18, 2, 3, 11, 0, 1, 4);
+    gate("parallel/apply_3q_par_18q", 18, 3, 0, 7, 15, 1, 4);
+    samples();
+    gate("one thread, H on 12 qubits", 12, 1, 5, 0, 0, 0, 64);
+    gate("threads,    H on 12 qubits", 12, 1, 5, 0, 0, 1, 16);
+    gate("one thread, H on 14 qubits", 14, 1, 5, 0, 0, 0, 16);
+    gate("threads,    H on 14 qubits", 14, 1, 5, 0, 0, 1, 16);
+    gate("one thread, H on 15 qubits", 15, 1, 5, 0, 0, 0, 8);
+    gate("threads,    H on 15 qubits", 15, 1, 5, 0, 0, 1, 8);
+    gate("one thread, H on 16 qubits", 16, 1, 5, 0, 0, 0, 8);
+    gate("threads,    H on 16 qubits", 16, 1, 5, 0, 0, 1, 8);
+    gate("one thread, H on 18 qubits", 18, 1, 5, 0, 0, 0, 2);
+    gate("threads,    H on 18 qubits", 18, 1, 5, 0, 0, 1, 4);
+    if (sink == 1) { println("sink"); }
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

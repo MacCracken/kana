@@ -1,0 +1,910 @@
+# entanglement.cyr — density matrices, the measures of entanglement and of distance between states, and noise channels.
+# spec: entanglement.rs
+#
+# A system of two parts A and B has the dimension d_A d_B, and the index of |a⟩|b⟩ is a d_B + b. The `out` records are
+# state.cyr's: initialised before, freed and replaced on success, as they were on failure, and allowed to be an operand.
+
+# A density matrix: `dim` × `dim`, |ψ⟩⟨ψ| of a pure state and Σ pᵢ |ψᵢ⟩⟨ψᵢ| of a mixed one. It owns its elements: call
+# kana_density_init on a new one before anything else, and kana_density_drop when done with it.
+struct KanaDensityMatrix {
+    elements: KanaBuf;         # KanaComplexes, row by row
+    dim;
+}
+
+# Makes `rho` a new density matrix with no element, its memory to come from the Allocator `owner` (0: the freelist).
+fn kana_density_init(rho: *KanaDensityMatrix, owner = 0): i64 {
+    rho.dim = 0;
+    return kana_buf_init(_kana_density_buf(rho), owner);
+}
+
+# Frees what `rho` holds and leaves it with no element, with the same owner.
+fn kana_density_drop(rho: *KanaDensityMatrix): i64 {
+    rho.dim = 0;
+    return kana_buf_drop(_kana_density_buf(rho));
+}
+
+# The elements' buffer inside `rho`.
+#must_use
+fn _kana_density_buf(rho: *KanaDensityMatrix): *KanaBuf {
+    return rho;
+}
+
+# Gives `out` the dim² elements in `next` in place of its own.
+fn _kana_density_take(out: *KanaDensityMatrix, next: *KanaBuf, dim): i64 {
+    out.dim = dim;
+    return _kana_buf_move(_kana_density_buf(out), next);
+}
+
+# Makes `out` a copy of `rho`.
+fn kana_density_clone(out: *KanaDensityMatrix, rho: *KanaDensityMatrix, err: *KanaError = 0): i64 {
+    return _kana_density_copy(out, rho.dim, rho.elements.ptr, err);
+}
+
+# Makes `out` the density matrix with the dim² elements at `elements`, unchecked.
+fn _kana_density_copy(out: *KanaDensityMatrix, dim, elements, err: *KanaError): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_append(&next, elements, dim * dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return _kana_density_take(out, &next, dim);
+}
+
+# Makes `out` the density matrix of dimension `dim` with the `count` KanaComplexes at `elements`, dim² of them, row by
+# row and all finite. kana_density_validate says whether it is one of a state.
+fn kana_density_new(out: *KanaDensityMatrix, dim, elements, count, err: *KanaError = 0): i64 {
+    if (dim < 0) { return _kana_invalid(err, "density matrix dimension must not be negative, got {i}", dim); }
+    var e = _kana_check_matrix("density matrix", dim, elements, count, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    return _kana_density_copy(out, dim, elements, err);
+}
+
+# Makes `out` the density matrix |ψ⟩⟨ψ| of the `dim` amplitudes at `amps`, KanaComplexes.
+fn kana_density_from_pure_state(out: *KanaDensityMatrix, amps: *f64, dim, err: *KanaError = 0): i64 {
+    if (dim < 0) { return _kana_invalid(err, "a count must not be negative, got {i}", dim); }
+    if (dim > _KANA_DIM_MAX) { return _kana_invalid(err, "density matrix dimension {i} overflows", dim); }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, dim * dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var to: *f64 = _kana_f64s(next.ptr);
+    var i = 0;
+    while (i < dim) {
+        var ar: f64 = amps[2 * i];
+        var ai: f64 = amps[2 * i + 1];
+        var j = 0;
+        while (j < dim) {
+            var br: f64 = amps[2 * j];
+            var bi: f64 = amps[2 * j + 1];
+            to[2 * (i * dim + j)] = ar * br + ai * bi;
+            to[2 * (i * dim + j) + 1] = ai * br - ar * bi;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return _kana_density_take(out, &next, dim);
+}
+
+# The density matrix's dimension.
+#must_use
+fn kana_density_dim(rho: *KanaDensityMatrix): i64 {
+    return rho.dim;
+}
+
+# The density matrix's elements, dim² KanaComplexes row by row, until it is next written to or dropped.
+#must_use
+fn kana_density_elements(rho: *KanaDensityMatrix): *f64 {
+    return rho.elements.ptr;
+}
+
+# Puts the element at (row, col) at `out` and returns 1, or returns 0 when there is none.
+fn kana_density_element(out: *KanaComplex, rho: *KanaDensityMatrix, row, col): i64 {
+    if (row < 0 || row >= rho.dim || col < 0 || col >= rho.dim) { return 0; }
+    return _kana_entry(out, rho.elements.ptr, rho.elements.len, row * rho.dim + col);
+}
+
+# Puts the trace at `out`: 1 for a state.
+fn kana_density_trace(out: *KanaComplex, rho: *KanaDensityMatrix): i64 {
+    var m: *f64 = _kana_f64s(rho.elements.ptr);
+    out.re = 0.0;
+    out.im = 0.0;
+    var i = 0;
+    while (i < rho.dim) {
+        out.re = out.re + m[2 * (i * rho.dim + i)];
+        out.im = out.im + m[2 * (i * rho.dim + i) + 1];
+        i = i + 1;
+    }
+    return 0;
+}
+
+# KANA_ERR_NONE when `rho` is the density matrix of a state: Hermitian, of trace 1 and with no negative eigenvalue, each
+# within KANA_NORM_TOLERANCE. Otherwise the error that says what it is not.
+fn kana_density_validate(rho: *KanaDensityMatrix, err: *KanaError = 0): i64 {
+    var n = rho.dim;
+    var m: *f64 = _kana_f64s(rho.elements.ptr);
+    var w: i64[6];
+    var i = 0;
+    while (i < n) {
+        var j = i;
+        while (j < n) {
+            var a = 2 * (i * n + j);
+            var b = 2 * (j * n + i);
+            var re: f64 = f64_abs(m[a] - m[b]);
+            var im: f64 = f64_abs(m[a + 1] + m[b + 1]);
+            if ((re <= KANA_NORM_TOLERANCE && im <= KANA_NORM_TOLERANCE) == 0) {
+                w[0] = i;
+                w[1] = j;
+                memcpy(&w + 16, m + a, 16);
+                memcpy(&w + 32, m + b, 16);
+                return _kana_fail(err, KANA_ERR_INVALID_PARAMETER,
+                  "not Hermitian at ({i},{i}): ({},{}) vs conj ({},{})", &w, 6);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var tr: KanaComplex;
+    kana_density_trace(&tr, rho);
+    if ((f64_abs(tr.re - 1.0) <= KANA_NORM_TOLERANCE && f64_abs(tr.im) <= KANA_NORM_TOLERANCE) == 0) {
+        return _kana_invalid(err, "trace = ({}, {}), expected (1, 0)", tr.re, tr.im);
+    }
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, 0);
+    if (_kana_hermitian_eigen(&eig, m, n, 0) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var e = KANA_ERR_NONE;
+    i = 0;
+    while (i < n && e == KANA_ERR_NONE) {
+        var l: f64 = load64(eig.values.ptr + 8 * i);
+        if ((l >= -KANA_NORM_TOLERANCE) == 0) {
+            e = _kana_invalid(err, "eigenvalue {i} = {} < 0 (not positive semi-definite)", i, l);
+        }
+        i = i + 1;
+    }
+    _kana_eigen_drop(&eig);
+    return e;
+}
+
+# The purity Tr(ρ²), as Σ |ρᵢⱼ|², which it is for a Hermitian ρ: 1 for a pure state and less for a mixed one.
+#must_use
+fn kana_density_purity(rho: *KanaDensityMatrix): f64 {
+    return _kana_weight(rho.elements.ptr, rho.elements.len);
+}
+
+# Makes `out` the eigenvalues of the Hermitian part of `rho`, f64s from the largest down. Each is right to about ε‖ρ‖_F.
+fn kana_density_hermitian_eigenvalues(out: *KanaBuf, rho: *KanaDensityMatrix, err: *KanaError = 0): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::entanglement::hermitian_eigenvalues");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, out.owner);
+    if (_kana_hermitian_eigen(&eig, rho.elements.ptr, rho.dim, 0) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return _kana_buf_move(out, _kana_eigen_values(&eig));
+}
+
+# Puts von Neumann's entropy −Tr(ρ log₂ ρ), in bits, at `out`: 0 for a pure state, and n for n qubits of which nothing
+# is known.
+fn kana_density_von_neumann_entropy(out: *f64, rho: *KanaDensityMatrix, err: *KanaError = 0): i64 {
+    return _kana_entropy(out, rho.elements.ptr, rho.dim, err);
+}
+
+# Puts −Σ λ log₂ λ over the positive eigenvalues λ of the n × n Hermitian matrix `m` at `out`.
+fn _kana_entropy(out: *f64, m: *f64, n, err: *KanaError): i64 {
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, 0);
+    if (_kana_hermitian_eigen(&eig, m, n, 0) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        var l: f64 = load64(eig.values.ptr + 8 * i);
+        if ((l <= 0.0) == 0) { sum = sum - l * _kana_log2(l); }         # a NaN is not passed over
+        i = i + 1;
+    }
+    _kana_eigen_drop(&eig);
+    if (sum <= 0.0) { sum = 0.0; }                                      # an eigenvalue rounded to just above 1
+    out[0] = sum;
+    return KANA_ERR_NONE;
+}
+
+# KANA_ERR_NONE when subsystems of dimensions `dim_a` and `dim_b` make up a system of dimension `dim`.
+fn _kana_check_parts(dim_a, dim_b, dim, err: *KanaError): i64 {
+    if (dim_a < 0 || dim_b < 0) { return _kana_incompatible_subsystems(err); }
+    var e = _kana_check_product(dim_a, dim_b, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    if (dim_a * dim_b != dim) { return _kana_incompatible_subsystems(err); }
+    return KANA_ERR_NONE;
+}
+
+# Puts the trace of the n × n matrix `m` over one of its two parts at `out`. The part kept has `kept` states whose
+# indices are `step` apart, and the one traced out has `gone`, `stride` apart.
+fn _kana_partial_trace(out: *f64, m: *f64, n, kept, step, gone, stride): i64 {
+    var i = 0;
+    while (i < kept) {
+        var j = 0;
+        while (j < kept) {
+            var re: f64 = 0.0;
+            var im: f64 = 0.0;
+            var k = 0;
+            while (k < gone) {
+                var at = 2 * ((i * step + k * stride) * n + j * step + k * stride);
+                re = re + m[at];
+                im = im + m[at + 1];
+                k = k + 1;
+            }
+            out[2 * (i * kept + j)] = re;
+            out[2 * (i * kept + j) + 1] = im;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Makes `out` the state of part A of `rho`, part B being traced out.
+fn kana_density_partial_trace_b(out: *KanaDensityMatrix, rho: *KanaDensityMatrix, dim_a, dim_b,
+  err: *KanaError = 0): i64 {
+    var e = _kana_check_parts(dim_a, dim_b, rho.dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, dim_a * dim_a, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    _kana_partial_trace(next.ptr, rho.elements.ptr, rho.dim, dim_a, dim_b, dim_b, 1);
+    return _kana_density_take(out, &next, dim_a);
+}
+
+# ── pure states of two parts ────────────────────────────────────────────────────────────────────────────────────────
+
+# Bell's four states, for kana_bell_state: (|00⟩ ± |11⟩)/√2 and (|01⟩ ± |10⟩)/√2.
+enum KanaBell { KANA_BELL_PHI_PLUS = 0; KANA_BELL_PHI_MINUS = 1; KANA_BELL_PSI_PLUS = 2; KANA_BELL_PSI_MINUS = 3; }
+
+# Puts the four amplitudes, KanaComplexes, of Bell's state `which`, a KANA_BELL_*, at `out`.
+fn _kana_bell(out: *f64, which): i64 {
+    memset(out, 0, 64);
+    var first = 2 * (which >> 1);                # |00⟩, or |01⟩
+    out[first] = _KANA_FRAC_1_SQRT_2;
+    out[6 - first] = _KANA_FRAC_1_SQRT_2;
+    if ((which & 1) == 1) { out[6 - first] = -_KANA_FRAC_1_SQRT_2; }
+    return 0;
+}
+
+# Puts the amplitudes of |Φ+⟩ = (|00⟩ + |11⟩)/√2, four KanaComplexes, at `out`.
+fn kana_bell_phi_plus(out: *f64): i64 {
+    return _kana_bell(out, KANA_BELL_PHI_PLUS);
+}
+
+# Puts the amplitudes of |Φ−⟩ = (|00⟩ − |11⟩)/√2, four KanaComplexes, at `out`.
+fn kana_bell_phi_minus(out: *f64): i64 {
+    return _kana_bell(out, KANA_BELL_PHI_MINUS);
+}
+
+# Puts the amplitudes of |Ψ+⟩ = (|01⟩ + |10⟩)/√2, four KanaComplexes, at `out`.
+fn kana_bell_psi_plus(out: *f64): i64 {
+    return _kana_bell(out, KANA_BELL_PSI_PLUS);
+}
+
+# Puts the amplitudes of |Ψ−⟩ = (|01⟩ − |10⟩)/√2, four KanaComplexes, at `out`.
+fn kana_bell_psi_minus(out: *f64): i64 {
+    return _kana_bell(out, KANA_BELL_PSI_MINUS);
+}
+
+# The concurrence 2|ad − bc| of the two-qubit pure state a|00⟩ + b|01⟩ + c|10⟩ + d|11⟩, the `dim` amplitudes at `amps`:
+# 0 for a product state and 1 for one as entangled as can be. 0 too when there are not four.
+#must_use
+fn kana_concurrence_pure(amps: *f64, dim): f64 {
+    if (dim != 4) { return 0.0; }
+    var re: f64 = (amps[0] * amps[6] - amps[1] * amps[7]) - (amps[2] * amps[4] - amps[3] * amps[5]);
+    var im: f64 = (amps[0] * amps[7] + amps[1] * amps[6]) - (amps[2] * amps[5] + amps[3] * amps[4]);
+    var size: f64 = _kana_hypot(re, im);
+    return 2.0 * size;
+}
+
+# Makes `out` the Schmidt coefficients, f64s from the largest down, of the pure state of two parts with the `dim`
+# amplitudes at `amps`: the λᵢ ≥ 0 with |ψ⟩ = Σ λᵢ |aᵢ⟩|bᵢ⟩. Those up to KANA_NORM_TOLERANCE are left out.
+#
+# They are the singular values of the amplitudes as a d_A × d_B matrix, so one that is 0 stays at the rounding level and
+# is not taken for entanglement.
+fn kana_schmidt_decomposition(out: *KanaBuf, amps: *f64, dim, dim_a, dim_b, err: *KanaError = 0): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::entanglement::schmidt_decomposition");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    if (dim_a < 0 || dim_b < 0) { return _kana_incompatible_subsystems(err); }
+    if (dim_b > 0 && dim_a > 0x7FFFFFFFFFFFFFFF / dim_b) {
+        return _kana_invalid(err, "dimension {i} × {i} overflows", dim_a, dim_b);
+    }
+    if (dim != dim_a * dim_b) { return _kana_dimension_mismatch(err, dim_a * dim_b, dim); }
+    var rows = dim_a;
+    var cols = dim_b;
+    if (dim_a > dim_b) {
+        rows = dim_b;
+        cols = dim_a;
+    }
+    var work: KanaBuf;
+    var next: KanaBuf;
+    kana_buf_init(&work, out.owner);
+    kana_buf_init(&next, out.owner);
+    if ((_kana_buf_zeroed(&work, dim, _KANA_C) | _kana_buf_zeroed(&next, rows, 8)) != KANA_ERR_NONE) {
+        kana_buf_drop(&work);
+        kana_buf_drop(&next);
+        return _kana_no_memory(err);
+    }
+    var m: *f64 = _kana_f64s(work.ptr);
+    if (dim_a <= dim_b) {
+        memcpy(m, amps, dim * _KANA_C);
+    } else {
+        var k = 0;
+        while (k < dim) {                        # the transpose, whose singular values are the same
+            var from = 2 * ((k % dim_a) * dim_b + k / dim_a);
+            m[2 * k] = amps[from];
+            m[2 * k + 1] = amps[from + 1];
+            k = k + 1;
+        }
+    }
+    var sv: *f64 = _kana_f64s(next.ptr);
+    _kana_singular_values(sv, m, rows, cols);
+    var kept = 0;
+    while (kept < rows && sv[kept] > KANA_NORM_TOLERANCE) { kept = kept + 1; }
+    next.len = kept;
+    kana_buf_drop(&work);
+    return _kana_buf_move(out, &next);
+}
+
+# Puts how many Schmidt coefficients the state has at `out`: 1 for a product state, and more for an entangled one.
+fn kana_schmidt_rank(out: *i64, amps: *f64, dim, dim_a, dim_b, err: *KanaError = 0): i64 {
+    var c: KanaBuf;
+    kana_buf_init(&c, 0);
+    var e = kana_schmidt_decomposition(&c, amps, dim, dim_a, dim_b, err);
+    if (e == KANA_ERR_NONE) { out[0] = c.len; }
+    kana_buf_drop(&c);
+    return e;
+}
+
+# ── tomography ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` the one-qubit density matrix (I + x X + y Y + z Z)/2 that has the expectation values x, y and z of Pauli's
+# operators: ⟨Z⟩ is P(|0⟩) − P(|1⟩), ⟨X⟩ the same after H, and ⟨Y⟩ after S† and then H. It is a state's only when
+# x² + y² + z² ≤ 1, which estimates from few counts may miss: kana_density_validate says.
+fn kana_tomography_single_qubit(out: *KanaDensityMatrix, x: f64, y: f64, z: f64, err: *KanaError = 0): i64 {
+    var m: f64[8];
+    m[0] = (1.0 + z) / 2.0;
+    m[1] = 0.0;
+    m[2] = x / 2.0;
+    m[3] = -y / 2.0;
+    m[4] = x / 2.0;
+    m[5] = y / 2.0;
+    m[6] = (1.0 - z) / 2.0;
+    m[7] = 0.0;
+    return _kana_density_copy(out, 2, &m, err);
+}
+
+# (⟨X⟩, ⟨Y⟩, ⟨Z⟩) from how often 0 and 1 were measured in the Z, X and Y bases, in that order. A basis with no count
+# gives 0.
+#must_use
+fn kana_estimate_pauli_expectations(z0, z1, x0, x1, y0, y1): (f64, f64, f64) {
+    return (_kana_expectation_of(x0, x1), _kana_expectation_of(y0, y1), _kana_expectation_of(z0, z1));
+}
+
+# (n0 − n1)/(n0 + n1), or 0 for no count.
+#must_use
+fn _kana_expectation_of(n0, n1): f64 {
+    var total: f64 = f64_from(n0) + f64_from(n1);
+    if (total == 0.0) { return 0.0; }
+    return f64_from(n0 - n1) / total;
+}
+
+# ── distances ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Puts the fidelity (Tr √(√ρ σ √ρ))² of two states at `out`: 1 when they are the same, and 0 when a measurement always
+# tells them apart.
+#
+# It is the square of the sum of the singular values of √ρ √σ. They are right to the rounding level, where the square
+# roots of √ρ σ √ρ's eigenvalues would be to its square root only. An eigenvalue of ρ or σ that is within its own
+# rounding of 0 is taken for 0, or a pure state's would count.
+fn kana_state_fidelity(out: *f64, rho: *KanaDensityMatrix, sigma: *KanaDensityMatrix, err: *KanaError = 0): i64 {
+    #ifdef KANA_LOGGING
+    _kana_span(SK_TRACE, "kana::entanglement::state_fidelity");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    if (rho.dim != sigma.dim) { return _kana_dimension_mismatch(err, rho.dim, sigma.dim); }
+    var n = rho.dim;
+    var work: KanaBuf;                           # three matrices and n f64s
+    kana_buf_init(&work, 0);
+    if (_kana_buf_zeroed(&work, 6 * n * n + n, 8) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var a: *f64 = _kana_f64s(work.ptr);
+    var b: *f64 = a + 2 * n * n;
+    var m: *f64 = b + 2 * n * n;
+    var sv: *f64 = m + 2 * n * n;
+    if ((_kana_square_root(a, rho) | _kana_square_root(b, sigma)) != KANA_ERR_NONE) {
+        kana_buf_drop(&work);
+        return _kana_no_memory(err);
+    }
+    _kana_matmul(a, b, n, m);
+    _kana_singular_values(sv, m, n, n);
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        sum = sum + sv[i];
+        i = i + 1;
+    }
+    kana_buf_drop(&work);
+    out[0] = _kana_clamp(sum * sum, 0.0, 1.0);
+    return KANA_ERR_NONE;
+}
+
+# Puts √ρ at `out`, the eigenvalues within rounding of 0 and the negative ones being taken for 0.
+fn _kana_square_root(out: *f64, rho: *KanaDensityMatrix): i64 {
+    var n = rho.dim;
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, 0);
+    if (_kana_hermitian_eigen(&eig, rho.elements.ptr, n, 1) != KANA_ERR_NONE) { return KANA_ERR_OUT_OF_MEMORY; }
+    var w: *f64 = _kana_f64s(eig.values.ptr);
+    var least: f64 = 0.0;
+    if (n > 0) { least = f64_from(n) * _KANA_EPSILON * w[0]; }
+    var i = 0;
+    while (i < n) {
+        if (w[i] <= least) { w[i] = 0.0; } else { w[i] = f64_sqrt(w[i]); }
+        i = i + 1;
+    }
+    _kana_hermitian_function(out, eig.vectors.ptr, w, n);
+    return _kana_eigen_drop(&eig);
+}
+
+# Puts the sum of the sizes of the eigenvalues of the n × n Hermitian matrix `m`, its trace norm, at `out`.
+fn _kana_trace_norm(out: *f64, m: *f64, n, err: *KanaError): i64 {
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, 0);
+    if (_kana_hermitian_eigen(&eig, m, n, 0) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var w: *f64 = _kana_f64s(eig.values.ptr);
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        sum = sum + f64_abs(w[i]);
+        i = i + 1;
+    }
+    out[0] = sum;
+    return _kana_eigen_drop(&eig);
+}
+
+# Puts the trace distance ½‖ρ − σ‖₁ at `out`, 0 to 1: by how much one measurement at best tells the two states apart.
+fn kana_trace_distance(out: *f64, rho: *KanaDensityMatrix, sigma: *KanaDensityMatrix, err: *KanaError = 0): i64 {
+    if (rho.dim != sigma.dim) { return _kana_dimension_mismatch(err, rho.dim, sigma.dim); }
+    var d: KanaBuf;
+    kana_buf_init(&d, 0);
+    if (_kana_buf_zeroed(&d, rho.elements.len, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var a: *f64 = _kana_f64s(rho.elements.ptr);
+    var b: *f64 = _kana_f64s(sigma.elements.ptr);
+    var to: *f64 = _kana_f64s(d.ptr);
+    var k = 0;
+    while (k < 2 * d.len) {
+        to[k] = a[k] - b[k];
+        k = k + 1;
+    }
+    var norm: f64 = 0.0;
+    var e = _kana_trace_norm(&norm, to, rho.dim, err);
+    if (e == KANA_ERR_NONE) { out[0] = 0.5 * norm; }
+    kana_buf_drop(&d);
+    return e;
+}
+
+# ── measures of entanglement ────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out` the matrix `rho` with part A transposed: element (a b, a' b') goes to (a' b, a b').
+fn kana_partial_transpose_a(out: *KanaDensityMatrix, rho: *KanaDensityMatrix, dim_a, dim_b, err: *KanaError = 0): i64 {
+    var e = _kana_check_parts(dim_a, dim_b, rho.dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var n = rho.dim;
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, n * n, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var row = 0;
+    while (row < n) {
+        var a = row / dim_b;
+        var b = row % dim_b;
+        var other = 0;
+        while (other < dim_a) {
+            # The dim_b elements of row (a, b) in the columns of |other⟩ move together.
+            memcpy(next.ptr + _KANA_C * ((other * dim_b + b) * n + a * dim_b),
+              rho.elements.ptr + _KANA_C * (row * n + other * dim_b), _KANA_C * dim_b);
+            other = other + 1;
+        }
+        row = row + 1;
+    }
+    return _kana_density_take(out, &next, n);
+}
+
+# Puts the negativity (‖ρ^(T_A)‖₁ − 1)/2 at `out`. One above 0 proves entanglement, and for 2 × 2 and 2 × 3 systems
+# there is none without it.
+fn kana_negativity(out: *f64, rho: *KanaDensityMatrix, dim_a, dim_b, err: *KanaError = 0): i64 {
+    var pt: KanaDensityMatrix;
+    kana_density_init(&pt, 0);
+    var e = kana_partial_transpose_a(&pt, rho, dim_a, dim_b, err);
+    var norm: f64 = 0.0;
+    if (e == KANA_ERR_NONE) { e = _kana_trace_norm(&norm, pt.elements.ptr, pt.dim, err); }
+    kana_density_drop(&pt);
+    if (e != KANA_ERR_NONE) { return e; }
+    out[0] = 0.0;
+    if ((norm <= 1.0) == 0) { out[0] = (norm - 1.0) / 2.0; }
+    return KANA_ERR_NONE;
+}
+
+# Puts the logarithmic negativity log₂(2 N + 1) at `out`, N being the negativity: a bound on the entanglement that can
+# be distilled.
+fn kana_log_negativity(out: *f64, rho: *KanaDensityMatrix, dim_a, dim_b, err: *KanaError = 0): i64 {
+    var n: f64 = 0.0;
+    var e = kana_negativity(&n, rho, dim_a, dim_b, err);
+    if (e == KANA_ERR_NONE) { out[0] = _kana_log1p(2.0 * n) / _KANA_LN_2; }
+    return e;
+}
+
+# Puts the mutual information S(A) + S(B) − S(AB), in bits, at `out`: everything the two parts have in common.
+fn kana_mutual_information(out: *f64, rho: *KanaDensityMatrix, dim_a, dim_b, err: *KanaError = 0): i64 {
+    var e = _kana_check_parts(dim_a, dim_b, rho.dim, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var part: KanaBuf;                           # the larger part's matrix: each is worked out in it
+    kana_buf_init(&part, 0);
+    var most = dim_a;
+    if (dim_b > most) { most = dim_b; }
+    if (_kana_buf_zeroed(&part, most * most, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var whole: f64 = 0.0;
+    var a: f64 = 0.0;
+    var b: f64 = 0.0;
+    e = _kana_entropy(&whole, rho.elements.ptr, rho.dim, err);
+    if (e == KANA_ERR_NONE) {
+        _kana_partial_trace(part.ptr, rho.elements.ptr, rho.dim, dim_a, dim_b, dim_b, 1);
+        e = _kana_entropy(&a, part.ptr, dim_a, err);
+    }
+    if (e == KANA_ERR_NONE) {
+        _kana_partial_trace(part.ptr, rho.elements.ptr, rho.dim, dim_b, 1, dim_a, dim_b);
+        e = _kana_entropy(&b, part.ptr, dim_b, err);
+    }
+    kana_buf_drop(&part);
+    if (e == KANA_ERR_NONE) { out[0] = a + b - whole; }
+    return e;
+}
+
+# The entanglement of formation of a two-qubit state with the concurrence c, by Wootters' formula: the entropy
+# −x log₂ x − y log₂ y of x = (1 + √(1 − c²))/2 and y = 1 − x. A c above 1 counts as 1.
+#must_use
+fn kana_entanglement_of_formation(c: f64): f64 {
+    if (c <= 0.0) { return 0.0; }
+    if (c > 1.0) { c = 1.0; }
+    # y = c²/(4x) and ln x = ln(1 − y) keep the digits that 1 − x and log₂ x lose when c is small.
+    var x: f64 = (1.0 + f64_sqrt((1.0 - c) * (1.0 + c))) / 2.0;
+    var y: f64 = c / x * (c / 4.0);
+    if (y == 0.0) { return 0.0; }
+    var lx: f64 = _kana_log1p(-y);
+    var ly: f64 = _kana_log2(y);
+    return -(x * lx / _KANA_LN_2) - y * ly;
+}
+
+# ── noise ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A noise channel ρ → Σ Eₖ ρ Eₖ†, by its Kraus operators Eₖ, with Σ Eₖ† Eₖ = I. It owns them: call kana_channel_init
+# on a new one before anything else, and kana_channel_drop when done with it.
+struct KanaNoiseChannel {
+    kraus: KanaBuf;            # the operators one after another, dim² KanaComplexes each
+    dim;
+    count;                     # how many there are
+}
+
+# Makes `ch` a new channel with no operator, its memory to come from the Allocator `owner` (0: the freelist).
+fn kana_channel_init(ch: *KanaNoiseChannel, owner = 0): i64 {
+    ch.dim = 0;
+    ch.count = 0;
+    return kana_buf_init(_kana_channel_buf(ch), owner);
+}
+
+# Frees what `ch` holds and leaves it with no operator, with the same owner.
+fn kana_channel_drop(ch: *KanaNoiseChannel): i64 {
+    ch.dim = 0;
+    ch.count = 0;
+    return kana_buf_drop(_kana_channel_buf(ch));
+}
+
+# The operators' buffer inside `ch`.
+#must_use
+fn _kana_channel_buf(ch: *KanaNoiseChannel): *KanaBuf {
+    return ch;
+}
+
+# Makes `out` a copy of `ch`.
+fn kana_channel_clone(out: *KanaNoiseChannel, ch: *KanaNoiseChannel, err: *KanaError = 0): i64 {
+    return _kana_channel_copy(out, ch.dim, ch.kraus.ptr, ch.count, err);
+}
+
+# Makes `out` the channel with the `count` operators at `kraus`, unchecked.
+fn _kana_channel_copy(out: *KanaNoiseChannel, dim, kraus, count, err: *KanaError): i64 {
+    var next: KanaBuf;
+    kana_buf_init(&next, out.kraus.owner);
+    if (_kana_buf_append(&next, kraus, count * dim * dim, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    return _kana_channel_take(out, &next, dim, count);
+}
+
+# Gives `out` the `count` operators in `next` in place of its own.
+fn _kana_channel_take(out: *KanaNoiseChannel, next: *KanaBuf, dim, count): i64 {
+    out.dim = dim;
+    out.count = count;
+    return _kana_buf_move(_kana_channel_buf(out), next);
+}
+
+# Makes `out` the channel of dimension `dim`, at least 1, with the `count` Kraus operators at `kraus`, dim²
+# KanaComplexes each. Every entry must be finite, and Σ Eₖ† Eₖ the identity to within 1e-6.
+fn kana_channel_new(out: *KanaNoiseChannel, dim, kraus, count, err: *KanaError = 0): i64 {
+    if (dim <= 0) { return _kana_invalid(err, "noise channel dimension must be > 0"); }
+    if (dim > _KANA_DIM_MAX) { return _kana_invalid(err, "dimension {i} × {i} overflows", dim, dim); }
+    if (count < 0) { return _kana_invalid(err, "a count must not be negative, got {i}", count); }
+    if (count > _KANA_BUF_MAX / (_KANA_C * dim * dim)) { return _kana_no_memory(err); }
+    var i = 0;
+    while (i < dim) {
+        var j = 0;
+        while (j < dim) {
+            var re: f64 = 0.0;
+            var im: f64 = 0.0;
+            var k = 0;
+            while (k < count * dim) {            # every row of every operator
+                var row: *f64 = _kana_f64s(kraus + _KANA_C * k * dim);
+                var xr: f64 = row[2 * i];
+                var xi: f64 = row[2 * i + 1];
+                var yr: f64 = row[2 * j];
+                var yi: f64 = row[2 * j + 1];
+                re = re + (xr * yr + xi * yi);
+                im = im + (xr * yi - xi * yr);
+                k = k + 1;
+            }
+            var want: f64 = 0.0;
+            if (i == j) { want = 1.0; }
+            if ((f64_abs(re - want) <= _KANA_KRAUS_TOLERANCE && f64_abs(im) <= _KANA_KRAUS_TOLERANCE) == 0) {
+                var w: i64[5];
+                w[0] = i;
+                w[1] = j;
+                w[2] = load64(&re);
+                w[3] = load64(&im);
+                w[4] = load64(&want);
+                return _kana_fail(err, KANA_ERR_INVALID_PARAMETER,
+                  "Kraus operators not trace-preserving: Σ E†E[{i},{i}] = ({:.6}, {:.6}), expected ({}, 0)", &w, 5);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return _kana_channel_copy(out, dim, kraus, count, err);
+}
+
+# The channel's dimension.
+#must_use
+fn kana_channel_dim(ch: *KanaNoiseChannel): i64 {
+    return ch.dim;
+}
+
+# How many Kraus operators the channel has.
+#must_use
+fn kana_channel_count(ch: *KanaNoiseChannel): i64 {
+    return ch.count;
+}
+
+# Kraus operator k of `ch`, which has it.
+#must_use
+fn _kana_kraus_at(ch: *KanaNoiseChannel, k): *f64 {
+    return ch.kraus.ptr + _KANA_C * k * ch.dim * ch.dim;
+}
+
+# Makes `out` the state that the channel makes of `rho`.
+fn kana_channel_apply(out: *KanaDensityMatrix, ch: *KanaNoiseChannel, rho: *KanaDensityMatrix,
+  err: *KanaError = 0): i64 {
+    if (rho.dim != ch.dim) { return _kana_dimension_mismatch(err, ch.dim, rho.dim); }
+    var n = ch.dim;
+    var next: KanaBuf;
+    var work: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    kana_buf_init(&work, 0);
+    if ((_kana_buf_zeroed(&next, n * n, _KANA_C) | _kana_buf_zeroed(&work, n * n, _KANA_C)) != KANA_ERR_NONE) {
+        kana_buf_drop(&next);
+        kana_buf_drop(&work);
+        return _kana_no_memory(err);
+    }
+    var k = 0;
+    while (k < ch.count) {
+        _kana_matmul(_kana_kraus_at(ch, k), rho.elements.ptr, n, work.ptr);
+        _kana_matmul_dagger_add(work.ptr, _kana_kraus_at(ch, k), n, next.ptr);
+        k = k + 1;
+    }
+    kana_buf_drop(&work);
+    return _kana_density_take(out, &next, n);
+}
+
+# Makes `out` the channel of `first` and then `second`. It has the product of their numbers of Kraus operators.
+fn kana_channel_compose(out: *KanaNoiseChannel, first: *KanaNoiseChannel, second: *KanaNoiseChannel,
+  err: *KanaError = 0): i64 {
+    if (first.dim != second.dim) { return _kana_dimension_mismatch(err, first.dim, second.dim); }
+    var n = first.dim;
+    if (second.count > 0 && first.count > _KANA_BUF_MAX / second.count) { return _kana_no_memory(err); }
+    var count = first.count * second.count;
+    if (count > 0 && n * n > _KANA_BUF_MAX / count) { return _kana_no_memory(err); }
+    var next: KanaBuf;
+    kana_buf_init(&next, out.kraus.owner);
+    if (_kana_buf_zeroed(&next, count * n * n, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var k = 0;
+    while (k < count) {
+        _kana_matmul(_kana_kraus_at(second, k / first.count), _kana_kraus_at(first, k % first.count), n,
+          next.ptr + _KANA_C * k * n * n);
+        k = k + 1;
+    }
+    return _kana_channel_take(out, &next, n, count);
+}
+
+# KANA_ERR_NONE when p is a probability. `what` names it in the message.
+fn _kana_check_probability(p: f64, what: cstring, err: *KanaError): i64 {
+    if (p >= 0.0 && p <= 1.0) { return KANA_ERR_NONE; }
+    return _kana_invalid(err, "{s} probability {} not in [0, 1]", what, p);
+}
+
+# Makes `out` the depolarizing channel ρ → (1 − 3p/4) ρ + (p/4)(XρX + YρY + ZρZ): with the probability p nothing is
+# left of the qubit's state.
+fn kana_channel_depolarizing(out: *KanaNoiseChannel, p: f64, err: *KanaError = 0): i64 {
+    var e = _kana_check_probability(p, "depolarizing", err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var s0: f64 = f64_sqrt(1.0 - 3.0 * p / 4.0);
+    var sp: f64 = f64_sqrt(p / 4.0);
+    var m: f64[32];
+    memset(&m, 0, 256);
+    m[0] = s0;                                   # √(1 − 3p/4) I
+    m[6] = s0;
+    m[10] = sp;                                  # √(p/4) X
+    m[12] = sp;
+    m[19] = -sp;                                 # √(p/4) Y
+    m[21] = sp;
+    m[24] = sp;                                  # √(p/4) Z
+    m[30] = -sp;
+    return _kana_channel_copy(out, 2, &m, 4, err);
+}
+
+# Makes `out` the channel of two operators, |0⟩⟨0| + √(1−γ)|1⟩⟨1| and √γ at the entry `at` of the second.
+fn _kana_channel_damping(out: *KanaNoiseChannel, gamma: f64, at, err: *KanaError): i64 {
+    var e = _kana_check_probability(gamma, "damping", err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var m: f64[16];
+    memset(&m, 0, 128);
+    m[0] = 1.0;
+    m[6] = f64_sqrt(1.0 - gamma);
+    m[8 + 2 * at] = f64_sqrt(gamma);
+    return _kana_channel_copy(out, 2, &m, 2, err);
+}
+
+# Makes `out` the amplitude damping channel, the decay of energy (T1): |1⟩ falls to |0⟩ with the probability gamma.
+fn kana_channel_amplitude_damping(out: *KanaNoiseChannel, gamma: f64, err: *KanaError = 0): i64 {
+    return _kana_channel_damping(out, gamma, 1, err);
+}
+
+# Makes `out` the phase damping channel, the loss of coherence without one of energy (T2), with the probability gamma.
+fn kana_channel_phase_damping(out: *KanaNoiseChannel, gamma: f64, err: *KanaError = 0): i64 {
+    return _kana_channel_damping(out, gamma, 3, err);
+}
+
+# Makes `out` the Choi matrix Σ E(|i⟩⟨j|) ⊗ |i⟩⟨j| of the channel, of dimension dim². Divided by `dim` it is a density
+# matrix. A map is completely positive exactly when its has no negative eigenvalue.
+fn kana_channel_choi_matrix(out: *KanaDensityMatrix, ch: *KanaNoiseChannel, err: *KanaError = 0): i64 {
+    var d = ch.dim;
+    if (d > 46340) { return _kana_no_memory(err); }         # d⁴ elements
+    var side = d * d;
+    var next: KanaBuf;
+    kana_buf_init(&next, out.elements.owner);
+    if (_kana_buf_zeroed(&next, side * side, _KANA_C) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    var to: *f64 = _kana_f64s(next.ptr);
+    var k = 0;
+    while (k < ch.count) {
+        # Element (a d + i, b d + j) is Σ Eₖ[a][i] Eₖ[b][j]*: Eₖ as one column, times its adjoint.
+        var m: *f64 = _kana_kraus_at(ch, k);
+        var row = 0;
+        while (row < side) {
+            var xr: f64 = m[2 * row];
+            var xi: f64 = m[2 * row + 1];
+            var col = 0;
+            while (col < side && (xr != 0.0 || xi != 0.0)) {
+                var yr: f64 = m[2 * col];
+                var yi: f64 = m[2 * col + 1];
+                var at = 2 * (row * side + col);
+                to[at] = to[at] + (xr * yr + xi * yi);
+                to[at + 1] = to[at + 1] + (xi * yr - xr * yi);
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+        k = k + 1;
+    }
+    return _kana_density_take(out, &next, side);
+}
+
+# The process fidelity with the channel that does nothing, Σ |Tr Eₖ|²/dim²: 1 for that channel itself.
+#must_use
+fn kana_channel_process_fidelity(ch: *KanaNoiseChannel): f64 {
+    var d = ch.dim;
+    var sum: f64 = 0.0;
+    var k = 0;
+    while (k < ch.count) {
+        var m: *f64 = _kana_kraus_at(ch, k);
+        var re: f64 = 0.0;
+        var im: f64 = 0.0;
+        var i = 0;
+        while (i < d) {
+            re = re + m[2 * (i * d + i)];
+            im = im + m[2 * (i * d + i) + 1];
+            i = i + 1;
+        }
+        sum = sum + (re * re + im * im);
+        k = k + 1;
+    }
+    return _kana_clamp(sum / (f64_from(d) * f64_from(d)), 0.0, 1.0);
+}
+
+# The average gate fidelity (d F + 1)/(d + 1), F being the process fidelity and d the dimension.
+#must_use
+fn kana_channel_average_gate_fidelity(ch: *KanaNoiseChannel): f64 {
+    var d: f64 = f64_from(ch.dim);
+    var f: f64 = kana_channel_process_fidelity(ch);
+    return (d * f + 1.0) / (d + 1.0);
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the density matrix as JSON to `out`. Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+fn kana_density_to_json(rho: *KanaDensityMatrix, out: *KanaBuf): i64 {
+    return _kana_json_put_numbers(out, "elements", _kana_density_buf(rho), "dim", rho.dim);
+}
+
+# Reads the `n` bytes at `p` as the JSON of a density matrix into `out`, and checks it as kana_density_new does.
+fn kana_density_from_json(out: *KanaDensityMatrix, p, n, err: *KanaError = 0): i64 {
+    var r: KanaJson;
+    var m: KanaBuf;
+    kana_buf_init(&m, out.elements.owner);
+    var dim = _kana_json_numbers(&r, _kana_json_open(&r, p, n, err), "elements", &m, "dim");
+    var e = _kana_json_close(&r);
+    if (e == KANA_ERR_NONE) {
+        e = kana_density_new(out, dim, m.ptr, m.len, err);
+        if (e != KANA_ERR_NONE && e != KANA_ERR_OUT_OF_MEMORY) { e = _kana_json_invalid(err); }
+    }
+    kana_buf_drop(&m);
+    return e;
+}
+
+# Appends the channel as JSON to `out`. Returns KANA_ERR_NONE, or KANA_ERR_OUT_OF_MEMORY with `out` as it was.
+fn kana_channel_to_json(ch: *KanaNoiseChannel, out: *KanaBuf): i64 {
+    var before = out.len;
+    var e = _kana_buf_cstr(out, "{") | _kana_json_put_key(out, "kraus_ops") | _kana_buf_cstr(out, "[");
+    var k = 0;
+    while (k < ch.count) {
+        if (k > 0) { e = e | _kana_buf_cstr(out, ","); }
+        e = e | _kana_json_put_rows(out, _kana_kraus_at(ch, k), ch.dim * ch.dim, 2);
+        k = k + 1;
+    }
+    e = e | _kana_buf_cstr(out, "]") | _kana_json_put_key(out, "dim") | _kana_buf_int(out, ch.dim);
+    e = e | _kana_buf_cstr(out, "}");
+    if (e == KANA_ERR_NONE) { return e; }
+    out.len = before;
+    return KANA_ERR_OUT_OF_MEMORY;
+}
+
+# Reads the `n` bytes at `p` as the JSON of a channel into `out`, and checks it as kana_channel_new does.
+fn kana_channel_from_json(out: *KanaNoiseChannel, p, n, err: *KanaError = 0): i64 {
+    var r: KanaJson;
+    var m: KanaBuf;
+    kana_buf_init(&m, out.kraus.owner);
+    var v = _kana_json_struct(&r, _kana_json_open(&r, p, n, err), 2);
+    var ops = _kana_json_array(&r, _kana_json_field(&r, v, 0, "kraus_ops"), -1);
+    var count = 0;
+    var short = -1;                              # the length of the first operator that is not dim² long
+    var dim = _kana_json_int(&r, _kana_json_field(&r, v, 1, "dim"), 0, _KANA_USIZE_MAX);
+    while (count < bayan_json_v_arr_len(ops) && r.code == KANA_ERR_NONE) {
+        var before = m.len;
+        _kana_json_f64_array(&r, bayan_json_v_arr_get(ops, count), 2, &m);
+        if (short < 0 && dim <= _KANA_DIM_MAX && m.len - before != dim * dim) { short = m.len - before; }
+        count = count + 1;
+    }
+    var e = _kana_json_close(&r);
+    if (e == KANA_ERR_NONE) {
+        if (short >= 0 && dim > 0) {
+            e = _kana_dimension_mismatch(err, dim * dim, short);
+        } else {
+            e = kana_channel_new(out, dim, m.ptr, count, err);
+        }
+        if (e != KANA_ERR_NONE && e != KANA_ERR_OUT_OF_MEMORY) { e = _kana_json_invalid(err); }
+    }
+    kana_buf_drop(&m);
+    return e;
+}

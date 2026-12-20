@@ -1,0 +1,312 @@
+# linalg.tcyr — 1.1.1's tests of linalg.rs, and what its answers owe to the mathematics: A v = λ v, V†V = I, the trace
+# and the determinant. Values against MPFR are truth.tcyr's.
+
+include "tests/library.cyr"
+
+# A Hermitian matrix with pseudo-random entries in [-0.5, 0.5).
+fn hermitian(m: *f64, n, seed): i64 {
+    random_seed(seed);
+    var i = 0;
+    while (i < n) {
+        m[2 * (i * n + i)] = random();
+        m[2 * (i * n + i) + 1] = 0.0;
+        var j = i + 1;
+        while (j < n) {
+            var re: f64 = random();
+            var im: f64 = random();
+            m[2 * (i * n + j)] = re;
+            m[2 * (i * n + j) + 1] = im;
+            m[2 * (j * n + i)] = re;
+            m[2 * (j * n + i) + 1] = -im;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# V diag(λ) V† is the matrix, V is unitary, and the eigenvalues go down.
+# rust src/linalg.rs: eigen_reconstructs_matrix
+fn reconstruction() {
+    test_group("eigenvectors give the matrix back");
+    var sizes: i64[5];
+    sizes[0] = 1;
+    sizes[1] = 2;
+    sizes[2] = 5;
+    sizes[3] = 16;
+    sizes[4] = 33;
+    var k = 0;
+    while (k < 5) {
+        var n = sizes[k];
+        var a: *f64 = floats(2 * n * n);
+        var back: *f64 = floats(2 * n * n);
+        hermitian(a, n, k + 1);
+        var eig: KanaEigen;
+        _kana_eigen_init(&eig, 0);
+        assert_eq(_kana_hermitian_eigen(&eig, a, n, 1), KANA_ERR_NONE, "decomposed");
+        _kana_hermitian_function(back, eig.vectors.ptr, eig.values.ptr, n);
+        assert_near_all(back, a, 2 * n * n, 0.00000000000001, "V diag(λ) V† = A");
+        assert_below(_kana_unitarity_deviation(eig.vectors.ptr, n), 0.00000000000001, "V†V = I");
+        var bad = 0;
+        var i = 1;
+        while (i < n) {
+            if (f64_total_cmp(load64(eig.values.ptr + 8 * i), load64(eig.values.ptr + 8 * i - 8)) > 0) {
+                bad = bad + 1;
+            }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, "from the largest down");
+        # The eigenvalues alone are the same.
+        var plain: KanaEigen;
+        _kana_eigen_init(&plain, 0);
+        assert_eq(_kana_hermitian_eigen(&plain, a, n, 0), KANA_ERR_NONE, "eigenvalues alone");
+        assert_near_all(plain.values.ptr, eig.values.ptr, n, 0.00000000000001, "... are the same");
+        assert_eq(plain.vectors.ptr, 0, "... and no vectors");
+        _kana_eigen_drop(&plain);
+        _kana_eigen_drop(&eig);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Matrices with equal eigenvalues, or none but 0.
+# rust src/linalg.rs: eigen_handles_degenerate_and_zero
+fn degenerate() {
+    test_group("equal eigenvalues");
+    var a: *f64 = floats(72);
+    _kana_set_identity(a, 6);
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, 0);
+    assert_eq(_kana_hermitian_eigen(&eig, a, 6, 1), KANA_ERR_NONE, "the identity");
+    var k = 0;
+    while (k < 6) { assert_same(load64(eig.values.ptr + 8 * k), 1.0, "... has only 1"); k = k + 1; }
+    _kana_eigen_drop(&eig);
+    memset(a, 0, 576);
+    assert_eq(_kana_hermitian_eigen(&eig, a, 6, 0), KANA_ERR_NONE, "the zero matrix");
+    k = 0;
+    while (k < 6) { assert_same(load64(eig.values.ptr + 8 * k), 0.0, "... has only 0"); k = k + 1; }
+    _kana_eigen_drop(&eig);
+    assert_eq(_kana_hermitian_eigen(&eig, a, 0, 1), KANA_ERR_NONE, "no matrix");
+    assert_eq(eig.values.len, 0, "... has none");
+    return 0;
+}
+
+# Determinants whose value is plain.
+# rust src/linalg.rs: determinant_matches_known_values
+fn determinants() {
+    test_group("determinants");
+    var d: KanaComplex;
+    var m: *f64 = floats(32);
+    _kana_set_identity(m, 4);
+    _kana_determinant4(&d, m);
+    assert(d.re == 1.0 && d.im == 0.0, "of the identity: 1");
+    memset(m, 0, 256);
+    m[1] = 1.0;
+    m[8] = 2.0;
+    m[16] = -1.0;
+    _kana_eliminate(&d, m, 3);
+    assert(d.re == 0.0 && d.im == -2.0, "of diag(i, 2, -1): -2i");
+    memset(m, 0, 256);
+    m[2] = 1.0;
+    m[4] = 1.0;
+    _kana_eliminate(&d, m, 2);
+    assert(d.re == -1.0 && d.im == 0.0, "of a swap: -1");
+    memset(m, 0, 256);
+    _kana_eliminate(&d, m, 4);
+    assert(d.re == 0.0 && d.im == 0.0, "of zero: 0");
+    return 0;
+}
+
+# The rank-1 matrix u vᵀ has the singular value ‖u‖‖v‖ and two zeros, and those of a square one, squared, are the
+# eigenvalues of M M†.
+# rust src/linalg.rs: singular_values_match_eigen_and_find_rank
+fn ranks() {
+    test_group("singular values and rank");
+    var u: f64[6];
+    u[0] = 0.3; u[1] = -0.2; u[2] = 0.1; u[3] = 0.9; u[4] = -0.4; u[5] = 0.05;
+    var v: f64[10];
+    v[0] = 0.2; v[1] = 0.1; v[2] = -0.7; v[3] = 0.3; v[4] = 0.0;
+    v[5] = 0.5; v[6] = 0.6; v[7] = -0.1; v[8] = 0.25; v[9] = 0.25;
+    var m: *f64 = floats(32);
+    var i = 0;
+    while (i < 3) {
+        var j = 0;
+        while (j < 5) {
+            m[2 * (5 * i + j)] = u[2 * i] * v[2 * j] - u[2 * i + 1] * v[2 * j + 1];
+            m[2 * (5 * i + j) + 1] = u[2 * i] * v[2 * j + 1] + u[2 * i + 1] * v[2 * j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var sv: *f64 = floats(4);
+    _kana_singular_values(sv, m, 3, 5);
+    var want: f64 = f64_sqrt(_kana_sum_squares(&u, 6) * _kana_sum_squares(&v, 10));
+    assert_near(sv[0], want, 0.000000000000001, "‖u‖‖v‖");
+    assert_below(sv[1], 0.000000000000001, "the second is 0");
+    assert_below(sv[2], 0.000000000000001, "... and the third");
+
+    var a: *f64 = floats(32);
+    var ad: *f64 = floats(32);
+    var gram: *f64 = floats(32);
+    hermitian(a, 4, 21);
+    _kana_dagger(a, 4, ad);
+    _kana_matmul(a, ad, 4, gram);
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, 0);
+    assert_eq(_kana_hermitian_eigen(&eig, gram, 4, 0), KANA_ERR_NONE, "M M†");
+    memcpy(m, a, 256);
+    _kana_singular_values(sv, m, 4, 4);
+    i = 0;
+    while (i < 4) {
+        assert_near(sv[i] * sv[i], load64(eig.values.ptr + 8 * i), 0.00000000000001, "σ² is its eigenvalue");
+        i = i + 1;
+    }
+    _kana_eigen_drop(&eig);
+    return 0;
+}
+
+# Equal singular values, and rows that are nothing but rounding, must not keep the sweeps going.
+# rust src/linalg.rs: singular_values_converge_quickly
+fn convergence() {
+    test_group("the sweeps end");
+    var n = 32;
+    var a: *f64 = floats(2 * n * n);
+    var m: *f64 = floats(2 * n * n);
+    var sv: *f64 = floats(n);
+    hermitian(a, n, 31);
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, 0);
+    assert_eq(_kana_hermitian_eigen(&eig, a, n, 1), KANA_ERR_NONE, "a unitary");
+    var s: f64 = 1.0 / f64_sqrt(32.0);
+    var from = _kana_f64s(eig.vectors.ptr);
+    var k = 0;
+    while (k < 2 * n * n) {
+        var x: f64 = load64(from + 8 * k);
+        m[k] = x * s;
+        k = k + 1;
+    }
+    assert_lte(_kana_singular_values(sv, m, n, n), 3, "over √32: three sweeps at most");
+    k = 0;
+    while (k < n) { assert_near(sv[k], s, 0.000000000000001, "... and every value 1/√32"); k = k + 1; }
+    _kana_eigen_drop(&eig);
+
+    random_seed(5);
+    var u: *f64 = floats(2 * n);
+    var w: *f64 = floats(2 * n);
+    k = 0;
+    while (k < 2 * n) {
+        u[k] = random();
+        w[k] = random();
+        k = k + 1;
+    }
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            var re: f64 = u[2 * i] * w[2 * j] - u[2 * i + 1] * w[2 * j + 1];
+            var im: f64 = u[2 * i] * w[2 * j + 1] + u[2 * i + 1] * w[2 * j];
+            re = re + 0.5 * (w[2 * i] * u[2 * j] - w[2 * i + 1] * u[2 * j + 1]);
+            im = im + 0.5 * (w[2 * i] * u[2 * j + 1] + w[2 * i + 1] * u[2 * j]);
+            m[2 * (i * n + j)] = re;
+            m[2 * (i * n + j) + 1] = im;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    assert_lte(_kana_singular_values(sv, m, n, n), 12, "of rank 2: twelve at most");
+    assert_below(sv[2], 0.00000000000001 * sv[0], "... and the third value is 0");
+    return 0;
+}
+
+# Entries whose squares overflow, and entries that are no number.
+# rust src/linalg.rs: eigen_survives_huge_entries
+fn extremes() {
+    test_group("huge and non-finite entries");
+    var huge: f64 = ganita_f64_pow_cr(10.0, 200.0);
+    var a: *f64 = floats(18);
+    a[0] = 0.5;
+    a[2] = huge;
+    a[4] = huge;
+    a[6] = 0.5;
+    var eig: KanaEigen;
+    _kana_eigen_init(&eig, 0);
+    var vectors = 0;
+    while (vectors < 2) {
+        assert_eq(_kana_hermitian_eigen(&eig, a, 2, vectors), KANA_ERR_NONE, "entries of 1e200");
+        var top: f64 = load64(eig.values.ptr);
+        var low: f64 = load64(eig.values.ptr + 8);
+        assert_near(top / huge, 1.0, 0.000000000000001, "the first eigenvalue");
+        assert_near(low / huge, -1.0, 0.000000000000001, "... and the second");
+        _kana_eigen_drop(&eig);
+        a[2] = F64_NAN;
+        assert_eq(_kana_hermitian_eigen(&eig, a, 2, vectors), KANA_ERR_NONE, "a NaN off the diagonal");
+        assert(f64_is_nan(load64(eig.values.ptr)) == 1 && f64_is_nan(load64(eig.values.ptr + 8)) == 1, "... in both");
+        _kana_eigen_drop(&eig);
+        a[2] = huge;
+        vectors = vectors + 1;
+    }
+    a[0] = F64_INFINITY;
+    assert_eq(_kana_hermitian_eigen(&eig, a, 1, 0), KANA_ERR_NONE, "an infinity alone");
+    assert_eq(f64_is_nan(load64(eig.values.ptr)), 1, "... is no eigenvalue");
+    _kana_eigen_drop(&eig);
+    return 0;
+}
+
+# Products with the identity and with the adjoint.
+# rust src/linalg.rs: matmul_and_dagger
+fn products() {
+    test_group("products");
+    var a: *f64 = floats(32);
+    var b: *f64 = floats(32);
+    var id: *f64 = floats(32);
+    hermitian(a, 4, 9);
+    _kana_dagger(a, 4, b);
+    assert_near_all(b, a, 32, 0.0, "a Hermitian matrix is its adjoint");
+    _kana_set_identity(id, 4);
+    _kana_matmul(a, id, 4, b);
+    assert_near_all(b, a, 32, 0.0, "A I = A");
+    var c: *f64 = floats(32);
+    var d: *f64 = floats(32);
+    var e: *f64 = floats(32);
+    random_seed(3);
+    var k = 0;
+    while (k < 32) { c[k] = random(); k = k + 1; }
+    _kana_dagger(c, 4, d);
+    _kana_matmul(a, d, 4, b);
+    _kana_matmul_dagger_add(a, c, 4, e);
+    assert_near_all(e, b, 32, 0.000000000000001, "A C† without forming C†");
+    return 0;
+}
+
+# A refused allocation is a code, and nothing is left behind.
+fn starved() {
+    test_group("no memory");
+    var a: *f64 = floats(50);
+    hermitian(a, 5, 2);
+    var grants = 0;
+    while (grants < 3) {
+        var eig: KanaEigen;
+        _kana_eigen_init(&eig, fail_after_n_allocs(grants));
+        assert_eq(_kana_hermitian_eigen(&eig, a, 5, 1), KANA_ERR_OUT_OF_MEMORY, "refused");
+        assert_eq(eig.values.ptr + eig.vectors.ptr, 0, "... and empty");
+        grants = grants + 1;
+    }
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    reconstruction();
+    degenerate();
+    determinants();
+    ranks();
+    convergence();
+    extremes();
+    products();
+    starved();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

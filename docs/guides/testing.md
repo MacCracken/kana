@@ -1,102 +1,36 @@
 # Kana — Testing Guide
 
-## Running Tests
-
-```bash
-# Full suite (all features)
-cargo test --all-features
-
-# Default features only
-cargo test
-
-# Specific module
-cargo test --all-features state::tests
-cargo test --all-features operator::tests
-cargo test --all-features entanglement::tests
-cargo test --all-features circuit::tests
-cargo test --all-features dynamics::tests
-cargo test --all-features safe::tests
-cargo test --all-features bridge::tests
-cargo test --all-features parallel::tests
-cargo test --all-features linalg::tests    # eigen-solver, SVD, determinant
-cargo test --all-features kernels::tests   # gate kernels vs index-arithmetic reference
-
-# Doc tests (includes compile_fail)
-cargo test --all-features --doc
-
-# Integration tests
-cargo test --all-features --test integration
+```sh
+cyrius test                                    # every suite; `cyrius test tests/state.tcyr` is one
+cyrius test --bounds                           # every subscript checked
+cyrius test --aarch64                          # under qemu
+WINEDEBUG=-all cyrius test --win               # under wine: never two at once
+cyrius fuzz --poison=ab --bounds               # damaged JSON for every type
+bash scripts/gates.sh                          # all of these and the rest
 ```
 
-## Test Categories
+Read the summary lines and not the exit status alone: wine can lose a program's output and still give 0. The gate counts them.
 
-### Unit Tests (per module)
-- Gate correctness (Pauli algebra, involutions, controlled gates)
-- Measurement determinism (fixed random values → predictable outcomes)
-- Entanglement measures (Bell states, product states, known analytical values)
-- Decomposition roundtrips (ZYZ → reconstruct → compare)
-- Noise channel properties (trace preservation, purity reduction)
-- Time evolution (unitarity, energy conservation, decay rates)
+## What there is
 
-### Integration Tests (`tests/integration.rs`)
-- Cross-module workflows (circuit → state → entanglement)
-- Algorithm verification (Deutsch-Jozsa, Grover, QFT roundtrip)
-- Noise on circuit outputs
-- Bloch sphere ↔ tomography roundtrip
+| File | Holds the library to |
+|---|---|
+| `tests/truth.tcyr` | the exact value of every numeric function ([ADR 0005](../adr/0005-truth-gate.md)), and the same bits on every target |
+| `tests/linalg.tcyr`, `kernels.tcyr` | A v = λ v, V†V = I; every order of targets against explicit index arithmetic |
+| `tests/state.tcyr`, `operator.tcyr`, `entanglement.tcyr`, `dynamics.tcyr`, `circuit.tcyr` | closed forms, known gates and states, what each function refuses and says |
+| `tests/safe.tcyr` | no handle is good twice |
+| `tests/json.tcyr` | serde_json's bytes, and what it refuses |
+| `tests/foundation.tcyr`, `logging.tcyr` | memory, the errors' text, events and spans |
+| `tests/parallel.tcyr` | several threads give one thread's bits |
+| `tests/ai.tcyr` | the request on the wire, against a daimon on the loopback |
+| `tests/integration.tcyr` | the modules together |
 
-### Compile-Time Tests
-- `safe::Qubit` no-cloning: `compile_fail` doctest verifies moved qubit cannot be reused
-- Send+Sync assertions on all public types
+Most suites end by asserting that no block is left over and none was overrun, and make allocations fail one by one.
 
-### Property / Reference Tests (1.1.1)
-- Kernels: every 1/2/3-qubit target ordering against explicit index arithmetic; rayon kernels at every parallelization level against the sequential ones
-- Eigen-solver: reconstruction V Λ V† = A and orthonormal V for random Hermitian matrices up to 33×33
-- ZYZ: 300 random unitaries plus special cases reconstruct exactly; KAK recovers Weyl coordinates under random local unitaries; known gates (CNOT, iSWAP, SWAP, √SWAP, CP) give the right CNOT count
-- Fidelity: closed-form qubit formula, symmetry, multiplicativity over ⊗
-- Lindblad: against a literal O(d⁴) RK4 reference and analytic amplitude damping
-- QFT: equals the DFT matrix
-- Validation: every constructor and `Deserialize` impl rejects NaN/∞ and inconsistent shapes
+## Writing one
 
-### Feature Matrix
-CI runs `cargo clippy --no-default-features --features <set> --all-targets -D warnings` for each feature set (see `.github/workflows/ci.yml`), which catches code that only compiles or is only used under some features.
-
-## Writing New Tests
-
-```rust
-#[test]
-fn test_gate_preserves_normalization() {
-    let gate = Operator::hadamard();
-    let state = StateVector::zero(1);
-    let result = gate.apply(&state).unwrap();
-    assert!((result.norm() - 1.0).abs() < NORM_TOLERANCE);
-}
-```
-
-## Benchmarks
-
-```bash
-# Full benchmark suite
-cargo bench --all-features
-
-# Specific group
-cargo bench --all-features -- "circuit/"
-cargo bench --all-features -- "entanglement/"
-
-# Quick comparison
-cargo bench --all-features -- --quick
-```
-
-### Benchmark Groups
-- `state/` — creation, inner product, tensor product, probabilities
-- `operator/` — gate creation, apply, multiply, dagger, tensor product
-- `entanglement/` — Bell states, concurrence, density matrix, entropy
-- `circuit/` — execution (1-3q), algorithms (QFT, Grover, VQE), fusion
-- `noise/` — depolarizing, amplitude damping, phase damping
-- `measurement/` — measure, measure_qubit, sample, Bloch vector
-- `rotation/` — Rx creation, apply
-- `circuit_scale/` — 9–16 qubit H layers, CNOT/Toffoli chains, 10-qubit QFT
-- `measurement_scale/` — 1000 samples and single-qubit measurement on 10 qubits
-- `entanglement_scale/` — 16×16 and 64×64 eigenvalues, mixed fidelity, 10-qubit Schmidt
-- `dynamics/` — e^(−iHt), 2- and 3-qubit Lindblad evolution
-- `decomposition/` — ZYZ, KAK
-- `parallel/` — 18-qubit rayon kernels (low/high targets) and 10k-sample `sample_par` (needs `parallel`)
+- An expected value comes from a closed form, a definition or an independent computation in the test. It is never what a run printed.
+- A tolerance is what the arithmetic allows, 1e-14 and less. When one has to be raised, the truth gate is what says whether it may.
+- `# rust src/state.rs: test_a, test_b` above a function names the tests of 1.1.1 that it ports; `scripts/test_ledger.py` wants each of them.
+- A new numeric function gets its truth, from its definition, in `scripts/oracle/gen.py`, and a call in `tests/truth.tcyr`. Write the corpus
+  again with `--write`, and put a worse formula in the library to see the gate catch it.

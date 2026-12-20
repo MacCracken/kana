@@ -1,0 +1,166 @@
+# foundation.tcyr — owned memory, the errors and their text, and the math wrappers' edges.
+
+include "tests/library.cyr"
+
+# A buffer grows, keeps its contents, moves and clones apart, and gives every block back.
+fn buffers() {
+    test_group("owned buffers");
+    var live = fl_live_count();
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    ok(kana_buf_drop(&b), "dropping an empty buffer does nothing");
+    var bad = 0;
+    var i = 0;
+    while (i < 1000) {
+        var z: f64[2];
+        z[0] = f64_from(i);
+        z[1] = -f64_from(i);
+        bad = bad | _kana_buf_append(&b, &z, 1, _KANA_C);
+        i = i + 1;
+    }
+    var p: *f64 = _kana_f64s(b.ptr);
+    i = 0;
+    while (i < 1000) {
+        if (p[2 * i] != f64_from(i) || p[2 * i + 1] != -f64_from(i)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "1,000 complex numbers appended and read back");
+    assert_eq(fl_live_count(), live + 1, "growing frees each outgrown block");
+    var c: KanaBuf;
+    ok(_kana_buf_clone(&c, &b, _KANA_C), "a clone");
+    store64(c.ptr, 77);
+    assert_eq(load64(b.ptr), 0, "a write to the clone leaves the original");
+    ok(_kana_buf_move(&c, &b), "a move");
+    assert(b.ptr == 0 && b.len == 0 && c.len == 1000, "... empties the one and fills the other");
+    assert_eq(fl_live_count(), live + 1, "... whose own block is freed");
+    kana_buf_drop(&c);
+    ok(_kana_buf_zeroed(&b, 5, _KANA_C), "five zeros");
+    assert(b.len == 5 && b.cap == 5 && load64(b.ptr + 72) == 0, "... take room for five");
+    kana_buf_drop(&b);
+    ok(_kana_buf_zeroed(&b, 0, _KANA_C), "no zeros");
+    assert_eq(b.ptr, 0, "... take none");
+    refused(_kana_buf_zeroed(&b, 0x7FFFFFFFFFFFFFFF, _KANA_C), KANA_ERR_OUT_OF_MEMORY, "a size past the limit");
+    refused(_kana_buf_reserve(&b, (1 << 60) + 1, _KANA_C), KANA_ERR_OUT_OF_MEMORY, "... or whose bytes wrap round");
+    assert_eq(b.ptr, 0, "... and nothing is allocated");
+    return 0;
+}
+
+# Every variant has 1.1.1's text.
+# rust src/error.rs: test_dimension_mismatch, test_not_normalized, test_not_unitary, test_invalid_qubit
+# rust src/error.rs: test_incompatible_subsystems, test_division_by_zero, test_invalid_parameter, test_result_alias
+# rust src/error.rs: test_error_is_debug
+fn texts() {
+    test_group("the errors' text");
+    var err: KanaError;
+    kana_error_init(&err);
+    assert_streq(text_of(&err), "no error", "a new record");
+    refused(_kana_dimension_mismatch(&err, 4, 2), KANA_ERR_DIMENSION_MISMATCH, "dimensions");
+    assert_streq(text_of(&err), "invalid state dimension: expected 4, got 2", "... both named");
+    assert(err.expected == 4 && err.got == 2, "... and in the record");
+    refused(_kana_not_normalized(&err, 0.95), KANA_ERR_NOT_NORMALIZED, "a norm");
+    assert_streq(text_of(&err), "state vector not normalized: norm = 0.95 (expected 1.0)", "... named");
+    assert(err.value == 0.95 && err.expected == 0, "... and nothing of the last error left");
+    refused(_kana_not_unitary(&err, 0.01), KANA_ERR_NOT_UNITARY, "a deviation");
+    assert_streq(text_of(&err), "operator not unitary: U†U deviation = 0.01", "... named");
+    refused(_kana_invalid_qubit(&err, 5, 3), KANA_ERR_INVALID_QUBIT_INDEX, "a qubit");
+    assert_streq(text_of(&err), "invalid qubit index: 5 (system has 3 qubits)", "... named");
+    refused(_kana_incompatible_subsystems(&err), KANA_ERR_INCOMPATIBLE_SUBSYSTEMS, "subsystems");
+    assert_streq(text_of(&err), "incompatible subsystem dimensions for partial trace", "... said");
+    refused(_kana_division_by_zero(&err, "normalization of {i}", 3, 0), KANA_ERR_DIVISION_BY_ZERO, "a division");
+    assert_streq(text_of(&err), "division by zero in quantum calculation: normalization of 3", "... said where");
+    refused(_kana_invalid(&err, "negative probability"), KANA_ERR_INVALID_PARAMETER, "a parameter");
+    assert_streq(text_of(&err), "invalid parameter: negative probability", "... said why");
+    refused(_kana_no_memory(&err), KANA_ERR_OUT_OF_MEMORY, "memory");
+    assert_streq(text_of(&err), "out of memory", "... has no more to say");
+    var words: i64[5];
+    var x: *f64 = _kana_f64s(&words);
+    x[0] = 0.5;
+    x[1] = -0.0;
+    x[2] = 0.0000001;
+    words[3] = -7;
+    words[4] = "C";
+    _kana_fail(&err, KANA_ERR_INVALID_PARAMETER, "{} {:?} {:.6} {i} {s} {} {x", &words, 5);
+    assert_streq(text_of(&err), "invalid parameter: 0.5 -0.0 0.000000 -7 C {} {x", "each kind of placeholder");
+    refused(_kana_invalid(0, "no record"), KANA_ERR_INVALID_PARAMETER, "with no record, the code alone");
+    kana_error_set(&err, 99, "x", 1);
+    assert_streq(text_of(&err), "unknown error: x", "a code this build does not know");
+    kana_error_drop(&err);
+    var names: i64[10];
+    names[0] = "None";
+    names[1] = "DimensionMismatch";
+    names[2] = "NotNormalized";
+    names[3] = "NotUnitary";
+    names[4] = "InvalidQubitIndex";
+    names[5] = "IncompatibleSubsystems";
+    names[6] = "DivisionByZero";
+    names[7] = "InvalidParameter";
+    names[8] = "OutOfMemory";
+    names[9] = "Deserialize";
+    var k = 0;
+    while (k < 10) {
+        assert_streq(kana_error_name(k), names[k], names[k]);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# An error whose text cannot be allocated keeps its code.
+fn starved() {
+    test_group("no memory for a message");
+    var err: KanaError;
+    kana_error_init(&err, fail_after_n_allocs(0));
+    refused(_kana_invalid(&err, "got {i}", 5), KANA_ERR_INVALID_PARAMETER, "the code stands");
+    assert_eq(err.msg.len, 0, "... with no text");
+    kana_error_drop(&err);
+    kana_error_init(&err, fail_after_n_allocs(1));
+    _kana_invalid(&err, "a message that fills the first block and then {i} more", 123456789);
+    assert_eq(err.msg.len, 0, "a message cut short is emptied");
+    kana_error_drop(&err);
+    var out: KanaBuf;
+    kana_buf_init(&out, fail_after_n_allocs(0));
+    kana_error_init(&err);
+    _kana_dimension_mismatch(&err, 1, 2);
+    refused(kana_error_display(&err, &out), KANA_ERR_OUT_OF_MEMORY, "a text with no room");
+    assert_eq(out.len, 0, "... writes nothing");
+    return 0;
+}
+
+# The wrappers at their edges.
+fn primitives() {
+    test_group("the math wrappers");
+    assert_same(_kana_half_pow(0), 1.0, "2^0");
+    assert_same(_kana_half_pow(10), 0.0009765625, "2^-10");
+    assert_same(_kana_half_pow(1022) * 4.0, _kana_half_pow(1020), "2^-1022, the last normal one");
+    assert_eq(load64(_kana_bits_of(_kana_half_pow(1074))), 1, "2^-1074, the last of all");
+    assert_same(_kana_half_pow(1075), 0.0, "2^-1075");
+    assert_same(_kana_round(2.5), 3.0, "a half goes away from zero");
+    assert_same(_kana_round(-2.5), -3.0, "... on both sides");
+    assert_same(_kana_max(F64_NAN, 1.0), 1.0, "a NaN is no maximum");
+    assert_same(_kana_max(1.0, F64_NAN), 1.0, "... on either side");
+    assert_same(_kana_clamp(2.0, 0.0, 1.0), 1.0, "clamped");
+    assert_eq(f64_is_nan(_kana_clamp(F64_NAN, 0.0, 1.0)), 1, "... but for a NaN");
+    var s, c = _kana_sin_cos(0.0);
+    assert(s == 0.0 && c == 1.0, "sin 0 and cos 0");
+    assert_eq(_kana_finite2(1.0, F64_INFINITY), 0, "one infinity is enough");
+    return 0;
+}
+
+# The address of an f64's bits, in a place of its own.
+fn _kana_bits_of(x: f64): i64 {
+    var p: *f64 = floats(1);
+    p[0] = x;
+    return p;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    buffers();
+    texts();
+    starved();
+    primitives();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

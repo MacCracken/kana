@@ -23,7 +23,7 @@ responsibly through **GitHub Security Advisories**:
 
 ## Scope
 
-This policy covers the `kana` crate and its published API. Vulnerabilities
+This policy covers kana's source and its bundles in `dist/`. Vulnerabilities
 in dependencies should be reported to the respective upstream projects (and
 flagged here if they affect kana users).
 

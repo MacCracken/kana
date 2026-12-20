@@ -1,0 +1,17 @@
+# library.cyr — every module of the library, in the manifest's order, and what the suites share.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "src/json.cyr"
+include "src/linalg.cyr"
+include "src/kernels.cyr"
+include "src/state.cyr"
+include "src/operator.cyr"
+include "src/entanglement.cyr"
+include "src/dynamics.cyr"
+include "src/circuit.cyr"
+include "src/safe.cyr"
+include "tests/shared.cyr"

@@ -1,0 +1,230 @@
+# kernels.tcyr — a gate on any qubits, in any order, against the same by explicit index arithmetic.
+
+include "tests/library.cyr"
+
+# What the 2^k × 2^k matrix `m` makes of the amplitudes at `amps` on the targets, by the definition: for each index, the
+# sum over the gate's columns of the entry times the amplitude whose target bits are the column's.
+fn reference(out: *f64, amps: *f64, n, targets: *i64, k, m: *f64): i64 {
+    var i = 0;
+    while (i < 1 << n) {
+        var row = 0;
+        var j = 0;
+        while (j < k) {
+            row = 2 * row + ((i >> (n - 1 - targets[j])) & 1);
+            j = j + 1;
+        }
+        var re: f64 = 0.0;
+        var im: f64 = 0.0;
+        var c = 0;
+        while (c < 1 << k) {
+            var from = i;
+            j = 0;
+            while (j < k) {
+                var bit = 1 << (n - 1 - targets[j]);
+                from = from & ~bit;
+                if (((c >> (k - 1 - j)) & 1) == 1) { from = from | bit; }
+                j = j + 1;
+            }
+            var at = 2 * ((row << k) + c);
+            re = re + (m[at] * amps[2 * from] - m[at + 1] * amps[2 * from + 1]);
+            im = im + (m[at] * amps[2 * from + 1] + m[at + 1] * amps[2 * from]);
+            c = c + 1;
+        }
+        out[2 * i] = re;
+        out[2 * i + 1] = im;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# One gate on one choice of targets, whole or with every other entry 0.
+fn once(amps: *f64, n, targets: *i64, k, m: *f64): i64 {
+    var size = 2 << n;
+    var got: *f64 = floats(size);
+    var want: *f64 = floats(size);
+    memcpy(got, amps, 8 * size);
+    _kana_apply_gate(got, n, targets, k, m);
+    reference(want, amps, n, targets, k, m);
+    var planned: *f64 = floats(size);            # the same as a large register's gate is applied, in two parts
+    memcpy(planned, amps, 8 * size);
+    var bits: i64[3];
+    var j = 0;
+    while (j < k) {
+        bits[j] = _kana_qubit_bit(n, targets[j]);
+        j = j + 1;
+    }
+    var plan: KanaPlan;
+    _kana_plan(&plan, &bits, k, m);
+    var groups = 1 << (n - k);
+    _kana_apply_plan(planned, &plan, 0, groups / 3);
+    _kana_apply_plan(planned, &plan, groups / 3, groups);
+    var bad = 0;
+    var i = 0;
+    while (i < size) {
+        if ((f64_abs(got[i] - want[i]) <= 0.000000000000002) == 0) { bad = bad + 1; }
+        if ((f64_abs(planned[i] - want[i]) <= 0.000000000000002) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# Every choice of targets in every order on five qubits, and every qubit of registers of one to seven.
+# rust src/kernels.rs: kernels_match_reference_for_every_target_order, small_single_qubit_kernel_matches_lanes
+fn every_order() {
+    test_group("every order of targets");
+    random_seed(7);
+    var amps: *f64 = floats(256);
+    var m: *f64 = floats(128);
+    var sparse: *f64 = floats(128);
+    var i = 0;
+    while (i < 256) { amps[i] = random(); i = i + 1; }
+    i = 0;
+    while (i < 128) {
+        m[i] = random();
+        if (((i / 2) % 3) == 0) { sparse[i] = m[i]; }
+        i = i + 1;
+    }
+    var t: i64[3];
+    var bad = 0;
+    var n = 1;
+    while (n <= 7) {
+        t[0] = 0;
+        while (t[0] < n) { bad = bad + once(amps, n, &t, 1, m) + once(amps, n, &t, 1, sparse); t[0] = t[0] + 1; }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "one target");
+    var two = 0;
+    var three = 0;
+    var a = 0;
+    while (a < 5) {
+        var b = 0;
+        while (b < 5) {
+            t[0] = a;
+            t[1] = b;
+            if (a != b) { two = two + once(amps, 5, &t, 2, m) + once(amps, 5, &t, 2, sparse); }
+            var c = 0;
+            while (c < 5) {
+                t[2] = c;
+                if (a != b && a != c && b != c) {
+                    three = three + once(amps, 5, &t, 3, m) + once(amps, 5, &t, 3, sparse);
+                }
+                c = c + 1;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    assert_eq(two, 0, "two targets, 20 orders");
+    assert_eq(three, 0, "three targets, 60 orders");
+    return 0;
+}
+
+# The kinds of plan: every standard gate is a pair, and what is none is kept by its rows.
+fn plans() {
+    test_group("the kinds of plan");
+    var op: KanaOperator;
+    kana_operator_init(&op);
+    var plan: KanaPlan;
+    var bits: i64[3];
+    bits[0] = 4;
+    bits[1] = 2;
+    bits[2] = 1;
+    ok(kana_operator_toffoli(&op), "a Toffoli");
+    _kana_plan(&plan, &bits, 3, kana_operator_elements(&op));
+    assert(plan.kind == _KANA_PAIR_SWAP && plan.low == 6 && plan.high == 7, "exchanges |110⟩ and |111⟩");
+    ok(kana_operator_fredkin(&op), "a Fredkin");
+    _kana_plan(&plan, &bits, 3, kana_operator_elements(&op));
+    assert(plan.kind == _KANA_PAIR_SWAP && plan.low == 5 && plan.high == 6, "exchanges |101⟩ and |110⟩");
+    ok(kana_operator_cz(&op), "a CZ");
+    _kana_plan(&plan, &bits, 2, kana_operator_elements(&op));
+    assert(plan.kind == _KANA_PAIR_DIAGONAL && plan.low == 6 && plan.pair[0] == -1.0 && plan.pair[6] == 1.0,
+      "changes the sign of |11⟩ alone");
+    ok(kana_operator_identity(&op, 4), "the identity");
+    _kana_plan(&plan, &bits, 2, kana_operator_elements(&op));
+    assert(plan.kind == _KANA_PAIR_DIAGONAL && plan.pair[0] == 1.0 && plan.pair[6] == 1.0, "changes nothing");
+    ok(kana_operator_hadamard(&op), "an H");
+    _kana_plan(&plan, &bits, 1, kana_operator_elements(&op));
+    assert_eq(plan.kind, _KANA_PAIR_REAL, "is real");
+    ok(kana_operator_rx(&op, 0.5), "an Rx");
+    _kana_plan(&plan, &bits, 1, kana_operator_elements(&op));
+    assert_eq(plan.kind, _KANA_PAIR_ANY, "is any");
+    var zero: *f64 = floats(32);
+    _kana_plan(&plan, &bits, 2, zero);
+    assert(plan.kind == _KANA_ROWS && plan.rows == 4, "a matrix of 0 has four rows");
+    zero[0] = 1.0;
+    zero[10] = 1.0;
+    zero[18] = 1.0;                              # row 2 is column 1's, which is no partner of it
+    zero[30] = 1.0;
+    _kana_plan(&plan, &bits, 2, zero);
+    assert(plan.kind == _KANA_ROWS && plan.rows == 1, "a row with another's column is kept as a row");
+    memset(zero, 0, 256);
+    var amps: *f64 = floats(8);
+    amps[3] = 5.0;
+    var t: i64[2];
+    t[0] = 0;
+    t[1] = 1;
+    _kana_apply_gate(amps, 2, &t, 2, zero);
+    assert_same(amps[3], 0.0, "and a matrix of 0 makes everything 0");
+    kana_operator_drop(&op);
+    return 0;
+}
+
+# Matrices that change two basis states of any two or three qubits, of every kind, in every place.
+fn pairs() {
+    test_group("pairs of every kind");
+    random_seed(12);
+    var amps: *f64 = floats(64);
+    var i = 0;
+    while (i < 64) { amps[i] = random(); i = i + 1; }
+    var m: *f64 = floats(128);
+    var t: i64[3];
+    var bad = 0;
+    var k = 2;
+    while (k <= 3) {
+        var side = 1 << k;
+        var a = 0;
+        while (a < side * side * 5) {
+            var p = a % side;
+            var q = (a / side) % side;
+            var kind = a / (side * side);
+            if (p != q) {
+                _kana_set_identity(m, side);
+                var u: f64[8];
+                i = 0;
+                while (i < 8) {
+                    u[i] = random();
+                    if (kind == 1 && (i & 1) == 1) { u[i] = 0.0; }                  # real
+                    if (kind == 2 && i > 1 && i < 6) { u[i] = 0.0; }                # diagonal
+                    if (kind == 3) { u[i] = f64_from(i == 2 || i == 4); }           # the exchange
+                    if (kind == 4) { u[i] = f64_from(i == 6) + random() * f64_from(i < 2); }    # one of them alone
+                    i = i + 1;
+                }
+                memcpy(m + 2 * (p * side + p), &u, 16);
+                memcpy(m + 2 * (p * side + q), &u + 16, 16);
+                memcpy(m + 2 * (q * side + p), &u + 32, 16);
+                memcpy(m + 2 * (q * side + q), &u + 48, 16);
+                t[0] = a % 5;
+                t[1] = (t[0] + 1 + a % 4) % 5;
+                t[2] = (t[1] + 1) % 5;
+                if (t[2] == t[0]) { t[2] = (t[2] + 1) % 5; }
+                bad = bad + once(amps, 5, &t, k, m);
+            }
+            a = a + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "340 matrices");
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    every_order();
+    plans();
+    pairs();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

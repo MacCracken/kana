@@ -1,0 +1,163 @@
+# shared.cyr — what the suites share: comparisons of f64s, pseudo-random numbers, and zeroed arrays.
+
+var _random_state = 1;
+
+# Starts the pseudo-random numbers again from `seed`.
+fn random_seed(seed): i64 {
+    _random_state = seed;
+    return 0;
+}
+
+# The next pseudo-random f64 in [-0.5, 0.5): the generator 1.1.1's own tests use.
+fn random(): f64 {
+    _random_state = _random_state * 6364136223846793005 + 1442695040888963407;
+    return f64_from(_random_state >> 11) / 9007199254740992.0 - 0.5;
+}
+
+# `n` f64s, all 0, that nothing frees.
+fn floats(n): *f64 {
+    var p = alloc(8 * n);
+    memset(p, 0, 8 * n);
+    return p;
+}
+
+# Asserts |got − want| ≤ tol, and says both when it is not. A NaN is near nothing.
+fn assert_near(got: f64, want: f64, tol: f64, name): i64 {
+    var held = f64_abs(got - want) <= tol;
+    if (held == 0) {
+        fmt_float(got, 18);
+        print(" is not ", 8);
+        fmt_float(want, 18);
+        println("");
+    }
+    return assert(held, name);
+}
+
+# Asserts that the `n` f64s at `got` are each within tol of those at `want`.
+fn assert_near_all(got: *f64, want: *f64, n, tol: f64, name): i64 {
+    var k = 0;
+    var bad = 0;
+    while (k < n) {
+        if ((f64_abs(got[k] - want[k]) <= tol) == 0) {
+            if (bad == 0) { assert_near(got[k], want[k], tol, name); }
+            bad = bad + 1;
+        }
+        k = k + 1;
+    }
+    return assert_eq(bad, 0, name);
+}
+
+# Asserts 0 ≤ got ≤ most.
+fn assert_below(got: f64, most: f64, name): i64 {
+    return assert(got >= 0.0 && got <= most, name);
+}
+
+# Asserts that the two are the same number, whatever a zero's sign.
+fn assert_same(got: f64, want: f64, name): i64 {
+    return assert_near(got, want, 0.0, name);
+}
+
+# The text of an error as a C string that nothing frees.
+fn text_of(err: *KanaError): cstring {
+    var b: KanaBuf;
+    kana_buf_init(&b);
+    if (kana_error_display(err, &b) != KANA_ERR_NONE) { return "no memory for the text"; }
+    var p = c_string(&b);
+    kana_buf_drop(&b);
+    return p;
+}
+
+# The bytes of `b` as a C string that nothing frees.
+fn c_string(b: *KanaBuf): cstring {
+    var p = alloc(b.len + 1);
+    memcpy(p, b.ptr, b.len);
+    store8(p + b.len, 0);
+    return p;
+}
+
+# Asserts that a call succeeded, and says what its error was when it did not.
+fn ok(code, name): i64 {
+    if (code != KANA_ERR_NONE) { println(kana_error_name(code)); }
+    return assert_eq(code, KANA_ERR_NONE, name);
+}
+
+# Asserts that a call failed with the code `want`.
+fn refused(code, want, name): i64 {
+    if (code != want) { println(kana_error_name(code)); }
+    return assert_eq(code, want, name);
+}
+
+# 1 when the C string `s` has the C string `part` in it.
+fn has(s: cstring, part: cstring): i64 {
+    var n = strlen(part);
+    var p = s;
+    while (load8(p) != 0) {
+        if (strlen(p) >= n && memeq(p, part, n) == 1) { return 1; }
+        p = p + 1;
+    }
+    return 0;
+}
+
+# Asserts that the state has the probability `want` at the basis state i.
+fn assert_chance(s: *KanaStateVector, i, want: f64, tol: f64, name): i64 {
+    var there, p = kana_state_probability(s, i);
+    if (there == 0) { return assert(0 == 1, name); }
+    return assert_near(p, want, tol, name);
+}
+
+# Asserts that the state has the amplitude re + i im at the basis state i.
+fn assert_amplitude(s: *KanaStateVector, i, re: f64, im: f64, tol: f64, name): i64 {
+    var z: KanaComplex;
+    assert_eq(kana_state_amplitude(&z, s, i), 1, name);
+    assert_near(z.re, re, tol, name);
+    return assert_near(z.im, im, tol, name);
+}
+
+# Asserts that the density matrix or operator with the dimension and elements given has re + i im at (row, col).
+fn assert_entry(m: *f64, dim, row, col, re: f64, im: f64, tol: f64, name): i64 {
+    assert_near(m[2 * (row * dim + col)], re, tol, name);
+    return assert_near(m[2 * (row * dim + col) + 1], im, tol, name);
+}
+
+# Makes `s` a state of n qubits with pseudo-random amplitudes.
+fn random_state(s: *KanaStateVector, n): i64 {
+    var dim = 1 << n;
+    var p: *f64 = floats(2 * dim);
+    var k = 0;
+    while (k < 2 * dim) {
+        p[k] = random();
+        k = k + 1;
+    }
+    var norm: f64 = f64_sqrt(_kana_sum_squares(p, 2 * dim));
+    k = 0;
+    while (k < 2 * dim) {
+        p[k] = p[k] / norm;
+        k = k + 1;
+    }
+    return ok(kana_state_new(s, p, dim), "a pseudo-random state");
+}
+
+# Makes `u` a pseudo-random one-qubit unitary.
+fn random_unitary(u: *KanaOperator): i64 {
+    var a: f64 = 6.283185307179586 * random();
+    var b: f64 = 12.566370614359172 * random();
+    var g: f64 = 6.283185307179586 * random();
+    var d: f64 = 12.566370614359172 * random();
+    return ok(kana_operator_from_zyz(u, a, b, g, d), "a pseudo-random unitary");
+}
+
+# Ends a suite: no block is left over, none was overrun, and the count of failures fits an exit status.
+fn finish(live): i64 {
+    assert_eq(fl_live_count(), live, "nothing is left behind");
+    assert_eq(fl_poison_violations(), 0, "no write outside a block or after its free");
+    var failures = assert_summary();
+    if (failures > 0) { return 1; }
+    return 0;
+}
+
+# Starts a suite: the heaps, and the counting of live blocks, which is off without the poison mode.
+fn begin(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    return fl_live_count();
+}

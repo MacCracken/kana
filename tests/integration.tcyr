@@ -1,0 +1,183 @@
+# integration.tcyr — 1.1.1's integration tests: circuits, states, operators, entanglement and noise together.
+
+include "tests/library.cyr"
+
+# Circuits give the states that are known by other means.
+# rust tests/integration.rs: test_bell_state_via_circuit_components, test_circuit_execution_matches_manual
+# rust tests/integration.rs: test_bell_state_via_cnot_circuit, test_ghz_state_3q, test_swap_preserves_state
+# rust tests/integration.rs: test_cnot_non_adjacent_equals_manual
+fn states_from_circuits() {
+    test_group("states from circuits");
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    var t: KanaStateVector;
+    var z: KanaComplex;
+    kana_circuit_init(&c, 1);
+    kana_state_init(&s);
+    kana_state_init(&t);
+    ok(kana_circuit_hadamard(&c, 0), "H");
+    ok(kana_circuit_execute(&s, &c), "run");
+    ok(kana_state_plus(&t), "|+⟩");
+    ok(kana_state_inner_product(&z, &s, &t), "their overlap");
+    assert_near(z.re, 1.0, 0.0000000000000003, "is 1");
+    kana_circuit_drop(&c);
+    kana_circuit_init(&c, 2);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_cnot(&c, 0, 1);
+    ok(kana_circuit_execute(&s, &c), "a Bell pair");
+    var b: f64[8];
+    kana_bell_phi_plus(&b);
+    assert_near_all(kana_state_amplitudes(&s), &b, 8, 0.0000000000000002, "is |Φ+⟩");
+    assert_near(kana_concurrence_pure(kana_state_amplitudes(&s), 4), 1.0, 0.0000000000000004, "of concurrence 1");
+    kana_circuit_drop(&c);
+    kana_circuit_init(&c, 3);
+    kana_circuit_hadamard(&c, 0);
+    kana_circuit_cnot(&c, 0, 1);
+    kana_circuit_cnot(&c, 0, 2);
+    ok(kana_circuit_execute(&s, &c), "three qubits as one");
+    assert_chance(&s, 0, 0.5, 0.0000000000000004, "|000⟩");
+    assert_chance(&s, 7, 0.5, 0.0000000000000004, "|111⟩");
+    assert_eq(kana_state_support_size(&s), 2, "and no other");
+    kana_circuit_drop(&c);
+    kana_circuit_init(&c, 3);
+    var a: *f64 = floats(16);
+    a[8] = 1.0;
+    ok(kana_state_new(&s, a, 8), "|100⟩");
+    kana_circuit_cnot(&c, 0, 2);
+    kana_circuit_swap(&c, 0, 1);
+    kana_circuit_swap(&c, 0, 1);
+    ok(kana_circuit_execute_on(&s, &c, &s), "CNOT(0, 2), and two SWAPs");
+    assert_chance(&s, 5, 1.0, 0.0, "|101⟩");
+    kana_circuit_drop(&c);
+    kana_state_drop(&s);
+    kana_state_drop(&t);
+    return 0;
+}
+
+# Two bits in one qubit arrive, all four of them.
+# rust tests/integration.rs: test_superdense_coding_all_messages
+fn two_bits() {
+    test_group("superdense coding");
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    var b: KanaBuf;
+    kana_circuit_init(&c);
+    kana_state_init(&s);
+    kana_buf_init(&b);
+    var rs: f64[2];
+    rs[0] = 0.5;
+    rs[1] = 0.5;
+    var k = 0;
+    while (k < 4) {
+        ok(kana_circuit_superdense_coding(&c, k >> 1, k & 1), "two bits");
+        ok(kana_circuit_execute_with_measurement(&s, &b, &c, &rs, 2), "sent");
+        assert(b.len == 2 && load64(b.ptr + 8) == k >> 1 && load64(b.ptr + 24) == (k & 1), "arrive");
+        k = k + 1;
+    }
+    kana_buf_drop(&b);
+    kana_state_drop(&s);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# A pseudo-random state goes from qubit 0 to qubit 2, whatever is measured on the way.
+# rust tests/integration.rs: test_teleportation_circuit_structure, test_teleportation_zero_state
+fn teleported() {
+    test_group("teleportation");
+    var c: KanaCircuit;
+    var s: KanaStateVector;
+    var q: KanaStateVector;
+    var b: KanaBuf;
+    kana_circuit_init(&c);
+    kana_state_init(&s);
+    kana_state_init(&q);
+    kana_buf_init(&b);
+    ok(kana_circuit_teleportation(&c), "its circuit");
+    assert(kana_circuit_num_qubits(&c) == 3 && kana_circuit_num_gates(&c) == 6, "six gates on three qubits");
+    random_seed(8);
+    var k = 0;
+    while (k < 12) {
+        random_state(&q, 1);
+        ok(kana_state_zero(&s, 2), "a shared pair to be");
+        ok(kana_state_tensor_product(&s, &q, &s), "... beside the state to send");
+        var rs: f64[2];
+        rs[0] = 0.25 + 0.5 * f64_from(k & 1);
+        rs[1] = 0.25 + 0.5 * f64_from((k >> 1) & 1);
+        ok(kana_circuit_teleportation(&c), "the circuit");
+        ok(kana_circuit_execute_on_with_measurement(&s, &b, &c, &s, &rs, 2), "run");
+        var m0 = load64(b.ptr + 8);
+        var m1 = load64(b.ptr + 24);
+        assert(m0 == (k & 1) && m1 == ((k >> 1) & 1), "each result in its turn");
+        kana_circuit_drop(&c);
+        kana_circuit_init(&c, 3);
+        ok(kana_circuit_teleportation_correction(&c, m0, m1), "what they call for");
+        ok(kana_circuit_execute_on(&s, &c, &s), "done");
+        var sent: *f64 = kana_state_amplitudes(&q);
+        var got: *f64 = kana_state_amplitudes(&s) + 2 * (4 * m0 + 2 * m1);
+        assert_near_all(got, sent, 4, 0.000000000000001, "the state is there");
+        k = k + 1;
+    }
+    kana_buf_drop(&b);
+    kana_state_drop(&s);
+    kana_state_drop(&q);
+    kana_circuit_drop(&c);
+    return 0;
+}
+
+# States, their matrices, and noise on them.
+# rust tests/integration.rs: test_density_matrix_from_state_vector, test_reduced_density_matrix_entropy
+# rust tests/integration.rs: test_bloch_roundtrip, test_noise_channel_on_circuit_output
+fn mixed() {
+    test_group("from states to density matrices");
+    var s: KanaStateVector;
+    var rho: KanaDensityMatrix;
+    var sigma: KanaDensityMatrix;
+    var v: KanaBlochVector;
+    var ch: KanaNoiseChannel;
+    kana_state_init(&s);
+    kana_density_init(&rho);
+    kana_density_init(&sigma);
+    kana_channel_init(&ch);
+    random_seed(4);
+    var k = 0;
+    while (k < 10) {
+        random_state(&s, 1);
+        ok(kana_density_from_pure_state(&rho, kana_state_amplitudes(&s), 2), "its matrix");
+        assert_near(kana_density_purity(&rho), 1.0, 0.0000000000000007, "is pure");
+        ok(kana_state_bloch_vector(&v, &s), "its Bloch vector");
+        ok(kana_tomography_single_qubit(&sigma, v.x, v.y, v.z), "... and back");
+        assert_near_all(kana_density_elements(&sigma), kana_density_elements(&rho), 8, 0.0000000000000005,
+          "is the same");
+        ok(kana_channel_depolarizing(&ch, 0.5), "half depolarized");
+        ok(kana_channel_apply(&rho, &ch, &rho), "in place");
+        assert_near(kana_density_purity(&rho), 0.625, 0.000000000000001, "(1 + 1/4)/2");
+        ok(kana_density_validate(&rho), "a state still");
+        k = k + 1;
+    }
+    random_state(&s, 5);
+    ok(kana_density_from_pure_state(&rho, kana_state_amplitudes(&s), 32), "five qubits");
+    ok(kana_density_partial_trace_b(&sigma, &rho, 4, 8), "two of them");
+    var a: f64 = 0.0;
+    var b: f64 = 0.0;
+    ok(kana_density_von_neumann_entropy(&a, &sigma), "have an entropy");
+    ok(kana_mutual_information(&b, &rho, 4, 8), "and half of what they share with the rest");
+    assert_near(b, 2.0 * a, 0.0000000000001, "is the same");
+    kana_channel_drop(&ch);
+    kana_density_drop(&rho);
+    kana_density_drop(&sigma);
+    kana_state_drop(&s);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    var live = begin();
+    states_from_circuits();
+    two_bits();
+    teleported();
+    mixed();
+    return finish(live);
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

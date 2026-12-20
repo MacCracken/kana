@@ -1,0 +1,45 @@
+# print.cyr — how the examples print: text, integers, and numbers to so many places.
+
+# Prints a C string.
+fn say(text: cstring): i64 {
+    return print(text, strlen(text));
+}
+
+# Prints x to `places` decimals. What rounds to 0 is printed without a sign.
+fn say_fixed(x: f64, places): i64 {
+    var text[400];
+    var n = fmt_float_fixed_buf(load64(&x), &text, places);
+    var k = 0;
+    var zero = 1;
+    while (k < n) {
+        var c = load8(&text + k);
+        if (c >= 49 && c <= 57) { zero = 0; }
+        k = k + 1;
+    }
+    if (zero == 1 && load8(&text) == 45) { return print(&text + 1, n - 1); }
+    return print(&text, n);
+}
+
+# Prints a name and a number to four decimals on a line.
+fn say_line(name: cstring, x: f64): i64 {
+    say(name);
+    say_fixed(x, 4);
+    return println("");
+}
+
+# Prints the bytes of a KanaBuf, and empties it.
+fn say_buf(b: *KanaBuf): i64 {
+    print(b.ptr, b.len);
+    b.len = 0;
+    return println("");
+}
+
+# Ends the program with the error's text when a call failed.
+fn check(code, err: *KanaError): i64 {
+    if (code == KANA_ERR_NONE) { return 0; }
+    var text: KanaBuf;
+    kana_buf_init(&text);
+    if (kana_error_display(err, &text) == KANA_ERR_NONE) { say_buf(&text); }
+    sys_exit_group(1);
+    return 1;
+}

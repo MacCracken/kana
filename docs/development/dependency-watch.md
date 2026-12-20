@@ -1,53 +1,19 @@
 # Kana — Dependency Watch
 
-## Core Dependencies
+The toolchain is pinned in `cyrius.cyml`, 6.7.24, and `lib/` is vendored at the pin by `cyrius deps`; `cyrius.lock` has every file's hash.
 
-### serde (1.0.230)
-- **Status**: `^1.0.230`, `derive`
-- **Note**: Used for Serialize/Deserialize on all core types. Hard dependency.
+| Leaf | Used by | For |
+|---|---|---|
+| `string`, `fmt`, `alloc`, `vec`, `str`, `syscalls`, `io` | all | the base |
+| `math` | `mathx` and all | Rust's float rules: `total_cmp`, `copysign`, `round`, `is_finite` |
+| `ganita` | `mathx` | correctly rounded sin, cos, atan2, hypot, log2, log1p |
+| `bayan` | `json`, `owned` | the JSON tree, and the text of floats as serde and `{}` have it |
+| `float_text` | `owned` | `{:.N}` and `{:?}` of a float |
+| `freelist` | `owned` | the default allocator |
+| `sort` | `operator` | the columns of a sparse product |
+| `sakshi` | `logging` | events and spans, with `KANA_LOGGING` |
+| `thread` | `parallel` | in its own bundle |
+| `sandhi` and what it asks for | `ai` | HTTP, in its own bundle |
 
-### thiserror (2.0.21)
-- **Status**: `^2.0.21`
-- **Note**: Error derive macro only. Zero runtime cost.
-
-### tracing (0.1.44)
-- **Status**: `^0.1.44`
-- **Note**: Unconditional dependency. Since 1.1.1 every error is emitted as a `warn!` event (target `kana`) and expensive entry points have `trace` spans; without a subscriber this costs one atomic load per callsite. Structured logging when `logging` feature enables `tracing-subscriber`.
-
-## Optional Dependencies
-
-### hisab (1.4.0)
-- **Status**: Optional, gated behind `hisab-bridge` feature, `default-features = false, features = ["num"]`
-- **Note**: AGNOS math library. Provides ComplexMatrix, eigendecomposition, kronecker, matrix_exp. Only `num` is used, so consumers no longer compile hisab's transforms/geo/calc modules.
-- **AGNOS owned**: Yes
-
-### rayon (1.12.0)
-- **Status**: Optional, gated behind `parallel` feature
-- **Note**: Work-stealing parallelism for gate application on large statevectors. Auto-threshold at 1024 amplitudes (10 qubits).
-
-### reqwest (0.13.5)
-- **Status**: Optional, gated behind `ai` feature, `default-features = false, features = ["json", "rustls"]` (same as tarang)
-- **Note**: HTTP client for daimon/hoosh registration. 0.13 makes rustls (aws-lc-rs) the TLS backend; native-tls/OpenSSL is no longer pulled in.
-
-### tokio (removed in 1.1.1)
-- **Note**: Was a direct optional dependency of `ai` but never used by kana's code; reqwest brings the runtime pieces it needs. Callers of `DaimonClient::register_agent` run it on their own runtime.
-
-### serde_json (1.0.157)
-- **Status**: Optional (ai feature) + dev-dependency
-- **Note**: JSON parsing for AI responses and test serialization.
-
-### tracing-subscriber (0.3.23)
-- **Status**: Optional, gated behind `logging` feature
-- **Note**: Subscriber with `env-filter` and `fmt` features.
-
-## Dev Dependencies
-
-### criterion (0.8.2)
-- **Note**: Benchmarking with HTML reports. Not shipped to consumers. `criterion::black_box` is deprecated; benches use `std::hint::black_box`.
-
-## Known Duplicates
-
-- `syn` 2.x (criterion → ciborium → half → zerocopy-derive, dev only) and 3.x (reqwest → url → icu → displaydoc, `ai` only). Upstream ecosystem transition; `cargo deny` reports it as a warning.
-
-### serde_json (1.x)
-- **Note**: Test serialization roundtrips. Not shipped to consumers.
+No library outside the stdlib. hisab joins with its bridge. When the pin moves: `cyrius deps`, then `scripts/gates.sh`, whose digest says
+whether any result changed by a bit.

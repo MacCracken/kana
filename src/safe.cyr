@@ -1,0 +1,247 @@
+# safe.cyr — a circuit builder in which a qubit's state cannot be used twice: the no-cloning theorem.
+# spec: safe.rs
+#
+# A qubit is held by a handle. Each gate uses up the handles it is given and puts fresh ones in their place, so a copy
+# of a handle made before a gate is of no use after it: the next gate it is given to refuses it. Rust 1.1.1's handles
+# cannot be copied, and its compiler finds the mistake; Cyrius has no such types, so here it is found when the program
+# runs, as KANA_ERR_INVALID_PARAMETER. So is a handle from another builder, which 1.1.1 does not find.
+#
+#     kana_builder_new(&b, &q, 2, &err);           # q: two KanaQubits
+#     kana_builder_h(&b, &q, &err);
+#     kana_builder_cx(&b, &q, &q + sizeof(KanaQubit), &err);
+#     kana_builder_build(&circuit, &b, &q, 2, &err);
+
+# A handle of one qubit: the wire it is on, how many handles that wire had before it, and the builder it is of.
+struct KanaQubit { wire; ticket; builder; }
+
+# The result that measuring a qubit will have: which qubit it was.
+struct KanaClassicalBit { qubit; }
+
+# A builder. It owns what it has built: call kana_builder_init on a new one before anything else, and kana_builder_drop
+# when done with it. Its handles hold its address, so it stays where it is.
+struct KanaQuantumBuilder {
+    circuit: KanaCircuit;
+    tickets: KanaBuf;          # for each wire, the ticket of the one handle that is good
+}
+
+# Makes `b` a new builder with no qubit, its memory to come from the Allocator `owner` (0: the freelist).
+fn kana_builder_init(b: *KanaQuantumBuilder, owner = 0): i64 {
+    kana_buf_init(_kana_builder_tickets(b), owner);
+    return kana_circuit_init(_kana_builder_circuit(b), 0, owner);
+}
+
+# Frees what `b` holds and leaves it with no qubit: none of its handles is good.
+fn kana_builder_drop(b: *KanaQuantumBuilder): i64 {
+    kana_circuit_drop(_kana_builder_circuit(b));
+    return kana_buf_drop(_kana_builder_tickets(b));
+}
+
+# The circuit inside `b`.
+#must_use
+fn _kana_builder_circuit(b: *KanaQuantumBuilder): *KanaCircuit {
+    return b;
+}
+
+# The tickets' buffer inside `b`.
+#must_use
+fn _kana_builder_tickets(b: *KanaQuantumBuilder): *KanaBuf {
+    var p = b;
+    return p + offsetof(KanaQuantumBuilder, tickets);
+}
+
+# Handle k of the KanaQubits at `qubits`.
+#must_use
+fn _kana_qubit_at(qubits: *KanaQubit, k): *KanaQubit {
+    return qubits + k;
+}
+
+# Makes `b` the builder of a circuit on `n` qubits, and puts their handles at `qubits`, n KanaQubits.
+fn kana_builder_new(b: *KanaQuantumBuilder, qubits: *KanaQubit, n, err: *KanaError = 0): i64 {
+    var e = _kana_check_build(n, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var next: KanaBuf;
+    kana_buf_init(&next, b.tickets.owner);
+    if (_kana_buf_zeroed(&next, n, 8) != KANA_ERR_NONE) { return _kana_no_memory(err); }
+    kana_circuit_drop(_kana_builder_circuit(b));
+    b.circuit.num_qubits = n;
+    _kana_buf_move(_kana_builder_tickets(b), &next);
+    var k = 0;
+    while (k < n) {
+        var q: *KanaQubit = _kana_qubit_at(qubits, k);
+        q.wire = k;
+        q.ticket = 0;
+        q.builder = b;
+        k = k + 1;
+    }
+    return KANA_ERR_NONE;
+}
+
+# KANA_ERR_NONE when `q` is the last handle that `b` gave for its wire.
+fn _kana_check_handle(b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError): i64 {
+    if (q.builder != b || q.wire < 0 || q.wire >= b.tickets.len) {
+        return _kana_invalid(err, "qubit {i} is not a handle of this builder", q.wire);
+    }
+    if (load64(b.tickets.ptr + 8 * q.wire) != q.ticket) {
+        return _kana_invalid(err, "qubit {i} was already consumed by another gate", q.wire);
+    }
+    return KANA_ERR_NONE;
+}
+
+# Uses up the handle `q`, which is good, and makes it the fresh one.
+fn _kana_renew(b: *KanaQuantumBuilder, q: *KanaQubit): i64 {
+    q.ticket = q.ticket + 1;
+    store64(b.tickets.ptr + 8 * q.wire, q.ticket);
+    return KANA_ERR_NONE;
+}
+
+# Adds a fixed gate on the handles p, q and r, those of them that it is on.
+fn _kana_builder_fixed(b: *KanaQuantumBuilder, kind, p: *KanaQubit, q: *KanaQubit, r: *KanaQubit,
+  err: *KanaError): i64 {
+    var k = _kana_fixed_qubits(kind);
+    var e = _kana_check_handle(b, p, err);
+    if (e == KANA_ERR_NONE && k > 1) { e = _kana_check_handle(b, q, err); }
+    if (e == KANA_ERR_NONE && k > 2) { e = _kana_check_handle(b, r, err); }
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_fixed(_kana_builder_circuit(b), kind, p.wire, q.wire, r.wire, err); }
+    if (e != KANA_ERR_NONE) { return e; }
+    _kana_renew(b, p);
+    if (k > 1) { _kana_renew(b, q); }
+    if (k > 2) { _kana_renew(b, r); }
+    return KANA_ERR_NONE;
+}
+
+# Adds Hadamard's gate on `q`.
+fn kana_builder_h(b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_H, q, q, q, err);
+}
+
+# Adds Pauli's X on `q`.
+fn kana_builder_x(b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_X, q, q, q, err);
+}
+
+# Adds Pauli's Y on `q`.
+fn kana_builder_y(b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_Y, q, q, q, err);
+}
+
+# Adds Pauli's Z on `q`.
+fn kana_builder_z(b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_Z, q, q, q, err);
+}
+
+# Adds the gate S on `q`.
+fn kana_builder_s(b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_S, q, q, q, err);
+}
+
+# Adds the gate T on `q`.
+fn kana_builder_t(b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_T, q, q, q, err);
+}
+
+# Adds a rotation on `q` by theta: around X, Y or Z for `axis` 0, 1 or 2.
+fn _kana_builder_turn(b: *KanaQuantumBuilder, axis, q: *KanaQubit, theta: f64, err: *KanaError): i64 {
+    var e = _kana_check_handle(b, q, err);
+    if (e == KANA_ERR_NONE) { e = _kana_circuit_turn(_kana_builder_circuit(b), axis, q.wire, theta, err); }
+    if (e != KANA_ERR_NONE) { return e; }
+    return _kana_renew(b, q);
+}
+
+# Adds the rotation of `q` around X by theta.
+fn kana_builder_rx(b: *KanaQuantumBuilder, q: *KanaQubit, theta: f64, err: *KanaError = 0): i64 {
+    return _kana_builder_turn(b, 0, q, theta, err);
+}
+
+# Adds the rotation of `q` around Y by theta.
+fn kana_builder_ry(b: *KanaQuantumBuilder, q: *KanaQubit, theta: f64, err: *KanaError = 0): i64 {
+    return _kana_builder_turn(b, 1, q, theta, err);
+}
+
+# Adds the rotation of `q` around Z by theta.
+fn kana_builder_rz(b: *KanaQuantumBuilder, q: *KanaQubit, theta: f64, err: *KanaError = 0): i64 {
+    return _kana_builder_turn(b, 2, q, theta, err);
+}
+
+# Adds a CNOT.
+fn kana_builder_cx(b: *KanaQuantumBuilder, control: *KanaQubit, target: *KanaQubit, err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_CNOT, control, target, target, err);
+}
+
+# Adds a controlled Z.
+fn kana_builder_cz(b: *KanaQuantumBuilder, p: *KanaQubit, q: *KanaQubit, err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_CZ, p, q, q, err);
+}
+
+# Adds a SWAP, and exchanges the two handles, so that each goes on holding the state it held.
+fn kana_builder_swap(b: *KanaQuantumBuilder, p: *KanaQubit, q: *KanaQubit, err: *KanaError = 0): i64 {
+    var e = _kana_builder_fixed(b, _KANA_GATE_SWAP, p, q, q, err);
+    if (e != KANA_ERR_NONE) { return e; }
+    var wire = p.wire;
+    var ticket = p.ticket;
+    p.wire = q.wire;
+    p.ticket = q.ticket;
+    q.wire = wire;
+    q.ticket = ticket;
+    return KANA_ERR_NONE;
+}
+
+# Adds Toffoli's gate.
+fn kana_builder_ccx(b: *KanaQuantumBuilder, c0: *KanaQubit, c1: *KanaQubit, target: *KanaQubit,
+  err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_TOFFOLI, c0, c1, target, err);
+}
+
+# Adds Fredkin's gate. The handles stay on their wires: whether the states change places depends on the control, so no
+# exchange of the handles would be right for every state.
+fn kana_builder_cswap(b: *KanaQuantumBuilder, control: *KanaQubit, p: *KanaQubit, q: *KanaQubit,
+  err: *KanaError = 0): i64 {
+    return _kana_builder_fixed(b, _KANA_GATE_FREDKIN, control, p, q, err);
+}
+
+# Adds the controlled `u`, a one-qubit operator.
+fn kana_builder_cu(b: *KanaQuantumBuilder, control: *KanaQubit, target: *KanaQubit, u: *KanaOperator,
+  err: *KanaError = 0): i64 {
+    var e = _kana_check_handle(b, control, err);
+    if (e == KANA_ERR_NONE) { e = _kana_check_handle(b, target, err); }
+    if (e == KANA_ERR_NONE) {
+        e = kana_circuit_controlled_u(_kana_builder_circuit(b), control.wire, target.wire, u, err);
+    }
+    if (e != KANA_ERR_NONE) { return e; }
+    _kana_renew(b, control);
+    return _kana_renew(b, target);
+}
+
+# Adds a measurement of `q`, and puts which qubit it is at `bit`.
+fn kana_builder_measure(bit: *KanaClassicalBit, b: *KanaQuantumBuilder, q: *KanaQubit, err: *KanaError = 0): i64 {
+    var e = _kana_check_handle(b, q, err);
+    if (e == KANA_ERR_NONE) { e = kana_circuit_measure(_kana_builder_circuit(b), q.wire, err); }
+    if (e != KANA_ERR_NONE) { return e; }
+    bit.qubit = q.wire;
+    return _kana_renew(b, q);
+}
+
+# Makes `out` the circuit that was built. All the builder's handles, `n` of them at `qubits` in any order, must be given
+# back: so none was lost and none copied. The builder is left with no qubit.
+fn kana_builder_build(out: *KanaCircuit, b: *KanaQuantumBuilder, qubits: *KanaQubit, n, err: *KanaError = 0): i64 {
+    var have = b.circuit.num_qubits;
+    if (n != have) { return _kana_invalid(err, "must return all {i} qubits, got {i}", have, n); }
+    var k = 0;
+    var e = KANA_ERR_NONE;
+    while (k < n && e == KANA_ERR_NONE) {        # a handle that is given twice is used up the first time
+        var q: *KanaQubit = _kana_qubit_at(qubits, k);
+        e = _kana_check_handle(b, q, err);
+        if (e == KANA_ERR_NONE) { store64(b.tickets.ptr + 8 * q.wire, -1); }
+        k = k + 1;
+    }
+    if (e != KANA_ERR_NONE) {
+        while (k > 1) {                          # those before it are good again
+            k = k - 1;
+            var r: *KanaQubit = _kana_qubit_at(qubits, k - 1);
+            store64(b.tickets.ptr + 8 * r.wire, r.ticket);
+        }
+        return e;
+    }
+    _kana_circuit_take(out, _kana_builder_circuit(b), KANA_ERR_NONE);
+    b.circuit.num_qubits = 0;
+    return kana_buf_drop(_kana_builder_tickets(b));
+}

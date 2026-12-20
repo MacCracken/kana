@@ -1,0 +1,58 @@
+# constants.cyr — the tolerances and limits of kana 1.1.1, and the mathematical constants its formulas use.
+# spec: state.rs, operator.rs, entanglement.rs, circuit.rs, dynamics.rs, linalg.rs, parallel.rs
+
+# How far from 1 the norm of a state may be, and the rounding level below which an amplitude, a coefficient or a matrix
+# entry counts as zero.
+const KANA_NORM_TOLERANCE = 0.0000000001;
+
+# The most qubits a state may have. 2^28 amplitudes are 4 GiB.
+const KANA_MAX_QUBITS = 28;
+
+# How far an entry of U†U may be from the identity's in an operation that needs a unitary.
+const _KANA_UNITARY_TOLERANCE = 0.00000001;
+
+# How far an entry of Σ E†E may be from the identity's in a noise channel.
+const _KANA_KRAUS_TOLERANCE = 0.000001;
+
+# How near a KAK coefficient must be to 0 or ±π/4 to be taken for it.
+const _KANA_KAK_TOLERANCE = 0.000000001;
+
+# How near an operator must be to the identity, or a block to a multiple of another, to be taken for it.
+const _KANA_SAME_TOLERANCE = 0.00000001;
+
+# How near a matrix must be to a standard gate's to be written as that gate in OpenQASM.
+const _KANA_QASM_TOLERANCE = 0.0000000001;
+
+# The largest part of its largest entry by which a Hermitian generator may differ from its adjoint.
+const _KANA_HERMITIAN_TOLERANCE = 0.000000000001;
+
+# A circuit renormalizes its state every this many gates.
+const _KANA_RENORMALIZE_EVERY = 100;
+
+# The most sweeps of a Jacobi iteration. It converges quadratically: a few hundred rows need fewer than 15.
+const _KANA_MAX_SWEEPS = 64;
+
+# Past this θ² + 1 rounds to θ², so that a rotation's tangent is 1/(2θ) to the last bit; and θ² cannot overflow.
+const _KANA_THETA_MAX = 10000000000000000.0;
+
+# Entries past this, 1e100, or under its inverse are scaled before they are squared.
+const _KANA_SCALE_TOP =
+10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0;
+
+# 2^-52, the spacing of the f64s at 1: Rust's f64::EPSILON.
+const _KANA_EPSILON = 0.0000000000000002220446049250313080847263336181640625;
+
+# π and the parts of it that the formulas name.
+const _KANA_PI = 3.141592653589793;
+const _KANA_TAU = 6.283185307179586;
+const _KANA_FRAC_PI_2 = 1.5707963267948966;
+const _KANA_FRAC_PI_4 = 0.7853981633974483;
+
+# 1/√2, the amplitude of an equal superposition.
+const _KANA_FRAC_1_SQRT_2 = 0.7071067811865476;
+
+# ln 2.
+const _KANA_LN_2 = 0.6931471805599453;
+
+# The bytes of a complex number: two f64s, the real part first.
+const _KANA_C = 16;

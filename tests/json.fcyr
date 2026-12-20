@@ -1,0 +1,165 @@
+# json.fcyr — damaged JSON for every type, under `cyrius fuzz --poison=ab --bounds`.
+#
+# Each input is a document with a few bytes changed, cut short or doubled. One that is read is written back, and read
+# and written again to the same bytes; one that is refused leaves the output as it was and gives a reason. One input
+# in four is read with memory that runs out. No input may leave a block behind or write outside one.
+
+include "tests/library.cyr"
+
+const ROUNDS = 40000;
+const TYPES = 7;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var taken = 0;
+
+# The next pseudo-random integer in 0 to n − 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A document of type k to start from.
+fn seed(k): cstring {
+    match k {
+        0 => { return "{\"amplitudes\":[[0.6,0.0],[0.0,-0.8]],\"num_qubits\":1}"; }
+        1 => { return "{\"elements\":[[1.0,0.0],[0.5,-2e-3],[0.0,1e5],[-1.0,0.0]],\"dim\":2}"; }
+        2 => { return "{\"elements\":[[0.5,0.0],[0.0,0.0],[0.0,0.0],[0.5,0.0]],\"dim\":2}"; }
+        3 => { return "{\"kraus_ops\":[[[1.0,0.0]],[[0.0,0.0]]],\"dim\":1}"; }
+        4 => {
+            return "{\"operator\":{\"elements\":[[1.0,0.0]],\"dim\":1},\"dissipators\":[[0.5,{\"elements\":[[2.0,1.0]],"
+                + "\"dim\":1}]]}";
+        }
+        5 => {
+            return "{\"num_qubits\":3,\"gates\":[{\"name\":\"H\",\"targets\":[0]},"
+                + "{\"name\":\"CU\",\"targets\":[2,1]}]}";
+        }
+        _ => { return "{\"name\":\"a\\u00e9\\n\",\"targets\":[0,7,9]}"; }
+    }
+    return "";
+}
+
+# The functions of type k: 0 its init, 1 its drop, 2 its reader and 3 its writer.
+fn part(k, which): i64 {
+    var f: i64[28];
+    f[0] = &kana_state_init; f[1] = &kana_state_drop; f[2] = &kana_state_from_json; f[3] = &kana_state_to_json;
+    f[4] = &kana_operator_init; f[5] = &kana_operator_drop; f[6] = &kana_operator_from_json;
+    f[7] = &kana_operator_to_json;
+    f[8] = &kana_density_init; f[9] = &kana_density_drop; f[10] = &kana_density_from_json;
+    f[11] = &kana_density_to_json;
+    f[12] = &kana_channel_init; f[13] = &kana_channel_drop; f[14] = &kana_channel_from_json;
+    f[15] = &kana_channel_to_json;
+    f[16] = &kana_hamiltonian_init; f[17] = &kana_hamiltonian_drop; f[18] = &kana_hamiltonian_from_json;
+    f[19] = &kana_hamiltonian_to_json;
+    f[20] = &circuit_init; f[21] = &kana_circuit_drop; f[22] = &kana_circuit_from_json; f[23] = &kana_circuit_to_json;
+    f[24] = &kana_gate_init; f[25] = &kana_gate_drop; f[26] = &kana_gate_from_json; f[27] = &kana_gate_to_json;
+    return f[4 * k + which];
+}
+
+# kana_circuit_init as the others are called.
+fn circuit_init(c: *KanaCircuit, owner): i64 {
+    return kana_circuit_init(c, 0, owner);
+}
+
+# Fills `buf` with a damaged document of type k. Returns its length.
+fn damaged(buf, k): i64 {
+    var text = seed(k);
+    var n = strlen(text);
+    memcpy(buf, text, n);
+    var edits = below(4);
+    while (edits > 0) {
+        var at = below(n);
+        var how = below(5);
+        if (how == 0) { store8(buf + at, below(256)); }
+        if (how == 1) { store8(buf + at, load8("0123456789-+.eE[]{},:\"\\ntf" + below(26))); }
+        if (how == 2) { n = at + 1; }
+        if (how == 3 && n < 300) {                                  # a byte twice
+            var j = n;
+            while (j > at) { store8(buf + j, load8(buf + j - 1)); j = j - 1; }
+            n = n + 1;
+        }
+        if (how == 4 && n > 2) {                                    # a byte gone
+            var i = at;
+            while (i < n - 1) { store8(buf + i, load8(buf + i + 1)); i = i + 1; }
+            n = n - 1;
+        }
+        edits = edits - 1;
+    }
+    return n;
+}
+
+# Reads one input into a record of type k, which holds its seed, and keeps the promises.
+fn once(k, buf, n, short_of): i64 {
+    var x: i64[32];                                                 # room for the largest record
+    var err: KanaError;
+    var first: KanaBuf;
+    var second: KanaBuf;
+    kana_error_init(&err);
+    kana_buf_init(&first);
+    kana_buf_init(&second);
+    fncall2(part(k, 0), &x, 0);
+    var text = seed(k);
+    expect(fncall4(part(k, 2), &x, text, strlen(text), 0) == KANA_ERR_NONE, "a seed is refused");
+    expect(fncall2(part(k, 3), &x, &first) == KANA_ERR_NONE, "a seed cannot be written");
+    if (short_of == 1) {
+        fncall1(part(k, 1), &x);
+        fncall2(part(k, 0), &x, fail_after_n_allocs(below(6)));
+        first.len = 0;
+        fncall2(part(k, 3), &x, &first);
+    }
+    var e = fncall4(part(k, 2), &x, buf, n, &err);
+    fncall2(part(k, 3), &x, &second);
+    if (e == KANA_ERR_NONE) {
+        taken = taken + 1;
+        first.len = 0;
+        if (short_of == 0) {
+            expect(fncall4(part(k, 2), &x, second.ptr, second.len, 0) == KANA_ERR_NONE, "what it wrote is refused");
+        }
+        fncall2(part(k, 3), &x, &first);
+    } else {
+        expect(err.code == e, "a refusal gives no reason");
+        expect(e == KANA_ERR_DESERIALIZE || e == KANA_ERR_OUT_OF_MEMORY, "a refusal of another kind");
+    }
+    expect(first.len == second.len && memeq(first.ptr, second.ptr, first.len) == 1, "the record has changed");
+    fncall1(part(k, 1), &x);
+    kana_error_drop(&err);
+    kana_buf_drop(&first);
+    return kana_buf_drop(&second);
+}
+
+# Runs the rounds.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var buf: i64[64];
+    var round = 0;
+    while (round < ROUNDS) {
+        var k = round % TYPES;
+        once(k, &buf, damaged(&buf, k), round % 4 == 3);
+        round = round + 1;
+    }
+    expect(fl_live_count() == live, "a block is left behind");
+    expect(fl_poison_violations() == 0, "a write outside a block");
+    expect(taken > ROUNDS / 20 && taken < ROUNDS, "the damage is too light or too heavy");
+    print_num(ROUNDS);
+    print(" inputs, ", 9);
+    print_num(taken);
+    print(" read, ", 7);
+    print_num(bad);
+    println(" broken promises");
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);
