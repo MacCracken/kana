@@ -4,7 +4,7 @@ All notable changes to kana will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2.0.0] — 2026-12-20
 
 **Kana is a Cyrius library.** Every module of the Rust crate 1.1.1 is ported but `bridge`, the conversions to hisab's types, which follows. The
 crate stays on crates.io as 1.1.1.

@@ -85,7 +85,8 @@
 - [x] The truth gate: 24 functions against their exact values, the same bits on three targets
 - [x] Seven results repaired where 1.1.1 lost digits or was wrong ([ADR 0006](../adr/0006-port-api-divergences.md))
 - [x] Builder handles that are of one builder; `parallel` functions that return their error
-- [ ] The release: `VERSION`, by the maintainer's word
+- [x] `VERSION` is 2.0.0
+- [ ] The release: the tag `2.0.0`, which the maintainer pushes
 - [ ] The audit after the release, and its repairs
 - [ ] The hisab bridge, as a bundle of its own
 - [ ] joshua and kiran

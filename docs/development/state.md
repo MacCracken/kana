@@ -4,7 +4,7 @@
 
 ## Version
 
-`VERSION` says **1.1.1**, the last Rust release. The port is complete in the working tree and becomes 2.0.0 by the maintainer's word.
+`VERSION` says **2.0.0**, the port to Cyrius. 1.1.1 was the last Rust release.
 
 ## The port, 2026-12-20
 
