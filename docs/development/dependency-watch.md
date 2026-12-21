@@ -14,15 +14,15 @@ The toolchain is pinned in `cyrius.cyml`, 6.7.24, and `lib/` is vendored at the 
 | `sakshi` | `logging` | events and spans, with `KANA_LOGGING` |
 | `thread` | `parallel` | in its own bundle |
 | `sandhi` and what it asks for | `ai` | HTTP, in its own bundle |
-| **hisab** 3.5.0, `[deps.hisab]`, test scope | `bridge` | hisab's complex matrices and their algebra, in its own bundle |
+| **hisab** 3.6.0, `[deps.hisab]`, test scope | `bridge` | hisab's complex matrices and their algebra, in its own bundle |
 
 No library outside the stdlib in the core. hisab is pinned at its release tag, for the test scope only: the bridge's suite, its rows in the
 truth gate and its example. It is put in front of every suite; the digest of the corpus without the bridge's rows is the same with it and
-without. hisab's tree is in work by another agent, moving to cyrius 6.7.24, so a defect found in hisab is written up for it, never repaired
-from here. Under 6.7.24, 3.5.0 gives 13 float warnings in code the bridge does not reach, which `scripts/gates.sh` passes for
-`lib/hisab.cyr` alone (`HISAB_OWN`); drop that when the pin moves to the release that clears them, in kana 2.1.1 (the roadmap). kana reads a ComplexMatrix's entries
-where hisab's `complex.cyr` header puts them, and `tests/bridge.tcyr` fails if they move. The cap, 65,536 entries, is copied into
-`_KANA_BRIDGE_ENTRIES`: check it at each pin.
+without. hisab has an agent of its own, so a defect found in it is written up for that agent, never repaired from here. 3.6.0 is on kana's
+toolchain, cyrius 6.7.24, and compiles without a warning, so the gate fails on any. From 3.5.0 to 3.6.0 (kana 2.1.1) the matrix code the
+bridge calls did not change but for the power of two that `cmat_exp` scales by, now from the correctly rounded `pow`: every result is the
+same to the bit. 3.6.0 needs cyrius 6.7.23 or later. kana reads a ComplexMatrix's entries where hisab's `complex.cyr` header puts them, and
+copies its cap, 65,536 entries, into `_KANA_BRIDGE_ENTRIES`: `tests/bridge.tcyr` fails if either moves.
 
-When a pin moves: `cyrius deps`, then `scripts/gates.sh`, whose digest says
-whether any result changed by a bit.
+When a pin moves: delete `cyrius.lock` if a git dependency's tag moved (`cyrius deps` alone keeps the old tag's commit beside the new
+one's, and says so), then `cyrius deps`, then `scripts/gates.sh`, whose digest says whether any result changed by a bit.

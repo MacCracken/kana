@@ -17,8 +17,9 @@ freed. A matrix holds at most 65,536 entries. And its tree is in work, moving to
 
 **The bridge is `dist/kana-bridge.cyr`, a bundle of its own, with 14 of `bridge.rs`'s 17 functions; the other three wait for hisab.**
 
-- **hisab is a test-scope dependency**, `[deps.hisab]` with `scope = "test"`, at the release tag `3.5.0`. The core still stands on the
-  stdlib alone, and a program that takes the bridge has hisab from a `[deps.hisab]` of its own. hisab's tree in work is never read.
+- **hisab is a test-scope dependency**, `[deps.hisab]` with `scope = "test"`, at a release tag: `3.5.0`, and `3.6.0` from 2.1.1. The core
+  still stands on the stdlib alone, and a program that takes the bridge has hisab from a `[deps.hisab]` of its own. hisab's
+  tree in work is never read.
 - **What a `to` function gives is hisab's**, allocated by `hisab_alloc`: the caller's `hisab_alloc_scope` says where it lives and when it
   goes, as for any hisab value. A `from` function copies, and takes nothing of hisab's.
 - **The four operations give kana's types, and free what hisab needed**: hisab's working memory goes to a `KanaRegion` of kana's, made its
@@ -41,7 +42,7 @@ freed. A matrix holds at most 65,536 entries. And its tree is in work, moving to
   memory it had. hisab 3.5.0's `cmat_exp` scales to a Frobenius norm of 1 before its Taylor series, where 1.1.1's hisab 1.4.0 stopped at
   5.37 ([0006](0006-port-api-divergences.md) A12).
 - **Negative** — every suite, bench and fuzz compile has hisab in front of it: some 0.85 s more a compile, 11 KB more static data, and the
-  13 float warnings hisab 3.5.0 gives under cyrius 6.7.24, which the gate passes for lib/hisab.cyr alone until the pin moves. The
+  13 float warnings hisab 3.5.0 gives under cyrius 6.7.24, which the gate passed for lib/hisab.cyr alone (3.6.0 gives none: 2.1.1). The
   shortest benches, under 150 ns, moved by up to 27 % with it, though kana's code did not change. A scope is
   hisab's state, one for the process: while a bridge operation runs, no other thread may call hisab. And kana reads a layout that hisab
   documents but could change: the suite fails at the next pin if it does.

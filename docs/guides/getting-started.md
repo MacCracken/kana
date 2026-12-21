@@ -50,13 +50,13 @@ Coming from the Rust crate: [migration to 2.0](migration-2.0.md).
 `dist/kana-ai.cyr`, also after the core, registers kana with daimon. It needs `sandhi` and the leaves that asks for.
 
 `dist/kana-bridge.cyr`, after the core, turns kana's types into hisab's and back, and has hisab work out the Kronecker product, the
-exponential and the (anti)commutator of operators. It needs hisab 3.5.0 or later, from a `[deps.hisab]` of the program's own, which puts
-`dist/hisab.cyr` first:
+exponential and the (anti)commutator of operators. It needs hisab 3.5.0 or later (kana's own suite runs on 3.6.0),
+from a `[deps.hisab]` of the program's own, which puts `dist/hisab.cyr` first:
 
 ```toml
 [deps.hisab]
 git = "https://github.com/MacCracken/hisab.git"
-tag = "3.5.0"
+tag = "3.6.0"
 modules = ["dist/hisab.cyr"]
 ```
 

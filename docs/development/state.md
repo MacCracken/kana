@@ -4,8 +4,8 @@
 
 ## Version
 
-`VERSION` says **2.1.0**: the hisab bridge ([ADR 0008](../adr/0008-hisab-bridge.md)), on 2.0.1, the port to Cyrius after its
-[audit](../audit/2026-12-20-audit.md). 1.1.1 was the last Rust release.
+`VERSION` says **2.1.1**: 2.1.0, the hisab bridge ([ADR 0008](../adr/0008-hisab-bridge.md)), moved to hisab 3.6.0.
+Before it 2.0.1, the port to Cyrius after its [audit](../audit/2026-12-20-audit.md). 1.1.1 was the last Rust release.
 
 ## The port, 2026-12-20
 
@@ -14,7 +14,7 @@
 | Scaffold, the frozen spec, the oracle | done |
 | `error`, `state`, `operator`, `entanglement`, `circuit`, `safe`, `dynamics`, `linalg`, `kernels`, `logging` | done |
 | `parallel`, `ai` | done, a bundle each |
-| `bridge` (hisab) | 14 of 17 functions, a bundle of its own, on hisab 3.5.0 (2.1.0). `is_unitary`, `is_hermitian` and `eigenvalues_hermitian` wait for hisab |
+| `bridge` (hisab) | 14 of 17 functions, a bundle of its own, on hisab 3.6.0 (2.1.1). `is_unitary`, `is_hermitian` and `eigenvalues_hermitian` wait for hisab, which has none of them in 3.6.0: asked for on 2026-12-21 ([roadmap](roadmap.md), V2.1) |
 | Tests: 291 Rust tests | 288 ported, 2 held for hisab, 1 with no counterpart |
 | Benches: 62 criterion benches | 62 twins ([figures](../benchmarks-rust-v-cyrius.md)) |
 | Examples: 5 | 5, held to closed forms, and a sixth of the bridge |
@@ -36,14 +36,17 @@ format, lint, documentation, coverage, the lock. aarch64 and Windows were emulat
 - **The decisions marked †** in [ADR 0004](../adr/0004-cyrius-port-rust-spec-accuracy-reference.md) are the family's defaults, and nobody has
   been asked.
 - `rust-old/` stays until the maintainer deletes it. No tool reads it.
-- **hisab 3.5.0 under cyrius 6.7.24** gives 13 float warnings, in `linalg_ext` and `diffgeo`, which the bridge does not reach. The gate passes
-  warnings from `lib/hisab.cyr` and no other, until the pin moves to hisab's next release, whose tree in work has rewritten those lines: kana 2.1.1, after that release.
-- **Static data**: hisab's globals bring every suite to some 128 KB, 2.7 KB under the compiler's 128 KiB advisory, which the gate fails on.
-  Almost all of it is stdlib and hisab globals that no suite reaches.
+- **Static data**: hisab 3.6.0's globals bring every suite, bench and fuzzer to within 1.9 to 2.3 KB of the compiler's 128 KiB advisory,
+  which the gate fails on; `tests/bridge.bcyr` is the nearest, at 129,184 bytes of 131,072. The next hisab pin may pass it. kana's own large
+  buffers are on the heap already, and almost all of the rest is stdlib and hisab globals that no suite reaches: `CYRIUS_DCE=1` drops 78 KB
+  of them, and the advisory went with them in `tests/kana.bcyr`.
 - **`cyrius distlib --all` exits 1**, as it did before the bridge: it compiles each profile bundle without the base bundle that it stands
   on, and so finds `KanaError` and the rest undefined in `kana-parallel`, `kana-ai` and now `kana-bridge`. The bundles are written and
   `distlib --check` passes. Filed for the cyrius agent on 2026-12-20, in the cyrius checkout on anshan:
   `docs/development/issues/2026-12-20-distlib-checks-a-profile-without-its-base-bundle-from-kana.md`.
+- **The gate resolves the dependencies alone before its lanes**, because two resolves of hisab at once on a cold `~/.cyrius/deps` (CI's)
+  collide: the second calls the first's half-made clone tampered. Filed for the cyrius agent on 2026-12-20, in the cyrius checkout on
+  anshan: `docs/development/issues/2026-12-20-two-resolves-of-one-git-dep-race-on-the-shared-cache-from-kana.md`.
 - **The bench programs have hisab in front of them**, as every test-scope compile has: the shortest benches, under 150 ns, moved by up to
   27 % with it against 2.0.1, as 2.0.1's own code does with hisab in front. The median over the 62 is 1.000. Read their history across
   2.1.0 with that in mind.

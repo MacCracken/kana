@@ -8,13 +8,14 @@ include "tests/library.cyr"
 
 const WINDOWS = 15;
 
-# The records the benches use, by number.
-var states: i64[50];                 # KanaStateVectors, 5 words each
-var ops: i64[50];                    # KanaOperators, 5
-var rhos: i64[50];                   # KanaDensityMatrices, 5
-var chans: i64[18];                  # KanaNoiseChannels, 6
-var circs: i64[80];                  # KanaCircuits, 5
-var hams: i64[27];                   # KanaHamiltonians, 9
+# The records the benches use, by number: tables that main allocates, since hisab's globals, which every bench program
+# has, leave little of the compiler's 128 KiB for static data.
+var states = 0;                      # 10 KanaStateVectors, 5 words each
+var ops = 0;                         # 10 KanaOperators, 5
+var rhos = 0;                        # 10 KanaDensityMatrices, 5
+var chans = 0;                       # 3 KanaNoiseChannels, 6
+var circs = 0;                       # 16 KanaCircuits, 5
+var hams = 0;                        # 3 KanaHamiltonians, 9
 var buf: i64[4];                     # a KanaBuf
 var found: i64[1];
 var bell: f64[8];
@@ -22,34 +23,41 @@ var swapped = 0;                     # 1,024 amplitudes with two exchanged
 var rs = 0;                          # 1,000 random numbers
 var sink = 0;
 
+# A table of n words, all 0.
+fn table(n) {
+    var p = alloc(8 * n);
+    memset(p, 0, 8 * n);
+    return p;
+}
+
 # State number k.
 fn st(k): *KanaStateVector {
-    return &states + 40 * k;
+    return states + 40 * k;
 }
 
 # Operator number k.
 fn op(k): *KanaOperator {
-    return &ops + 40 * k;
+    return ops + 40 * k;
 }
 
 # Density matrix number k.
 fn rho(k): *KanaDensityMatrix {
-    return &rhos + 40 * k;
+    return rhos + 40 * k;
 }
 
 # Channel number k.
 fn ch(k): *KanaNoiseChannel {
-    return &chans + 48 * k;
+    return chans + 48 * k;
 }
 
 # Circuit number k.
 fn ci(k): *KanaCircuit {
-    return &circs + 40 * k;
+    return circs + 40 * k;
 }
 
 # Hamiltonian number k.
 fn ham(k): *KanaHamiltonian {
-    return &hams + 72 * k;
+    return hams + 72 * k;
 }
 
 # The oracle of the Grover bench: it marks |11⟩.
@@ -335,6 +343,12 @@ fn measure(name, which, calls): i64 {
 # Runs the benches, in the order of 1.1.1's groups.
 fn main(): i64 {
     alloc_init();
+    states = table(50);
+    ops = table(50);
+    rhos = table(50);
+    chans = table(18);
+    circs = table(80);
+    hams = table(27);
     setup();
     measure("floor", 0, 4096);
     measure("state/zero_1q", 1, 4096);

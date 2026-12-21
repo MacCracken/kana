@@ -98,8 +98,10 @@
   and back; the Kronecker product, the exponential, the commutator and the anticommutator, which hisab works out
 - [x] hisab as a test-scope dependency at the release tag: the core stands on the stdlib alone
 - [x] The four operations in the truth gate, 213 rows; 8 of the module's 10 tests; a sixth example, on three targets; `tests/bridge.bcyr`
-- [ ] **What is still in Rust only**: hisab 1.4.0, the Rust crate, has these, and the Cyrius hisab does not yet (its audit's D161,
-  demand-gated: kana's ask is the demand). Each comes to the bridge when hisab has it, with its held test:
+- [ ] **What is still in Rust only**: hisab 1.4.0, the Rust crate, has these, and the Cyrius hisab does not yet, 3.6.0 included. Asked of
+  hisab on 2026-12-21, in its checkout:
+  `docs/development/issues/2026-12-21-no-complex-hermitian-eigen-or-unitary-hermitian-checks.md`.
+  Its roadmap had the eigenvalues alone, D161, waiting for a consumer to ask. Each comes to the bridge when hisab has it, with its held test:
   - [ ] `is_unitary(op, tol)`: hisab's `ComplexMatrix::is_unitary`, ‖U†U − I‖_F < tol, false for a matrix that is not square.
     `test_is_unitary_hadamard`
   - [ ] `is_hermitian(rho, tol)`: hisab's `ComplexMatrix::is_hermitian`, |a_rc − ā_cr|² ≤ tol² for every r ≤ c
@@ -107,14 +109,15 @@
     own. `test_eigenvalues_pure_state`
 - [x] The bridge's benches in `bench-history.csv`, run on a quiet machine; kana's 62 the same as 2.0.1's at the median
 
-## V2.1.1 — hisab's next release
+## V2.1.1 — hisab 3.6.0
 
-When hisab releases the work in its tree, its move to cyrius 6.7.24 and more repairs.
+hisab 3.6.0, its move to cyrius 6.7.24 and more repairs.
 
-- [ ] `[deps.hisab] tag` to that release, then `cyrius deps`
-- [ ] No hisab warning left for `scripts/gates.sh` to pass: `HISAB_OWN` goes
-- [ ] `tests/bridge.tcyr` holds hisab's cap and its ComplexMatrix layout: `_KANA_BRIDGE_ENTRIES` and the layout read follow it if either moved
-- [ ] The gates: the truth gate's rows of the bridge pass, and the digest says whether hisab's arithmetic changed a bit; the benches
+- [x] `[deps.hisab] tag` to 3.6.0
+- [x] No hisab warning left for `scripts/gates.sh` to pass: `HISAB_OWN` is gone
+- [x] `tests/bridge.tcyr` holds hisab's cap and its ComplexMatrix layout: neither moved
+- [x] The gates: the truth gate's rows of the bridge pass, and the digest is 2.1.0's: hisab's arithmetic did not change a bit
+- [x] The benches beside 2.1.0's, on a quiet machine: 1.007 at the median, within what one tree differs from itself
 
 ## V2.x — Advanced Compilation & Simulation
 

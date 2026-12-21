@@ -4,6 +4,34 @@ All notable changes to kana will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.1.1] — 2026-12-21
+
+The bridge's hisab is 3.6.0, on kana's own toolchain. No function of kana's changed, and no result by a bit.
+
+### Changed
+
+- `[deps.hisab]`, the test scope's, is at the tag `3.6.0` (it was `3.5.0`). The matrix code the bridge calls is the same but for the power
+  of two that `cmat_exp` scales by, now from the correctly rounded `pow`: the digest of the truth gate's 2,186 rows is 2.1.0's.
+  `dist/kana-bridge.cyr` differs from 2.1.0's in a comment and its version, so it goes with hisab 3.5.0 as before; 3.6.0 itself needs cyrius
+  6.7.23 or later.
+- `scripts/gates.sh` fails on any warning again. 2.1.0's passed the 13 that hisab 3.5.0 gave under cyrius 6.7.24; 3.6.0 gives none.
+- `tests/kana.bcyr` keeps its tables of records on the heap: with hisab 3.6.0's globals its static data was 56 bytes past the compiler's
+  128 KiB advisory.
+
+### Not yet
+
+- `is_unitary`, `is_hermitian` and `eigenvalues_hermitian` still wait: hisab 3.6.0 has none of them
+  ([roadmap](docs/development/roadmap.md), V2.1). Asked of hisab on 2026-12-21.
+
+### Performance
+
+- No change that the benches can tell. Over the 72, taken in turn with 2.1.0 four times each on an idle machine, the median ratio is 1.007,
+  where one tree's own rounds differ by 1.034 at the median. The most is 1.063 (`circuit_scale/h_toffoli_chain_12q`); three under 170 ns fell by
+  18 to 23 % (`circuit/10_gates_1q_fused` 167 → 128 ns). That is the bench program's, which has another hisab in front of it and its tables
+  on the heap: no function of kana's changed.
+  The bridge's stand within 5 % of 2.1.0's: an exponential of 4 × 4 68 µs, of 16 × 16 2.92 ms, a 16 × 16 commutator 240 µs.
+  [The comparison with 1.1.1](docs/benchmarks-rust-v-cyrius.md) is 5.8 times the crate's at the median, as before.
+
 ## [2.1.0] — 2026-12-20
 
 **The hisab bridge**: 1.1.1's `bridge`, on hisab 3.5.0, the Cyrius library ([ADR 0008](docs/adr/0008-hisab-bridge.md)). Read twice before

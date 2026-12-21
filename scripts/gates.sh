@@ -27,9 +27,6 @@ done
 T0=$(date +%s)
 SUITES=$(find tests -name '*.tcyr' | wc -l)
 
-# hisab 3.5.0's own warnings under this toolchain, in code the bridge does not reach (docs/development/dependency-watch.md).
-# They are hisab's to clear, and its tree in work has; until the pin moves they are not kana's. Any other warning fails.
-HISAB_OWN='^warning:lib/hisab\.cyr:'
 step() { # step <name> <pattern its log must have> <cmd...> : one line for the step, and its log's end when it fails
     local name=$1 pat=$2 log rc t
     shift 2
@@ -37,11 +34,11 @@ step() { # step <name> <pattern its log must have> <cmd...> : one line for the s
     t=$(date +%s)
     "$@" > "$log" 2>&1
     rc=$?
-    if [ $rc -eq 0 ] && tr -d '\r' < "$log" | grep -qE "$pat" && ! grep -vE "$HISAB_OWN" "$log" | grep -qiE '^warning|: warning|Traceback'; then
+    if [ $rc -eq 0 ] && tr -d '\r' < "$log" | grep -qE "$pat" && ! grep -qiE '^warning|: warning|Traceback' "$log"; then
         echo "ok    $LANE $name ($(($(date +%s) - t)) s)"
     else
         echo "FAIL  $LANE $name (exit $rc)"
-        grep -vE "^note|^ *note|$HISAB_OWN" "$log" | tail -15 | sed 's/^/      | /'
+        grep -vE "^note|^ *note" "$log" | tail -15 | sed 's/^/      | /'
     fi
 }
 tests() { # tests <name> <flags...> : the whole suite, every one of which must have a clean summary of its own

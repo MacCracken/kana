@@ -20,7 +20,7 @@ Names and calling conventions are in the [migration guide](../guides/migration-2
 | A9 | eigenvalues, and so e^(−iHt), of a matrix whose largest entry is below some 1e-308 | NaN | scaled first (2.0.1) |
 | A10 | `evolution_operator` of an H with an entry whose size is past the f64s | any is taken for Hermitian | only one that is (2.0.1) |
 | A11 | `is_tensor_product_form` | divides by the first entry past 1e-8, which may be mostly rounding | by the largest (2.0.1) |
-| A12 | the bridge's `matrix_exp` | hisab 1.4.0's: A halved until ‖A‖_F ≤ 5.37, then 20 terms of Taylor's series, though its comment says Padé [13/13]. e^5.37 is short by 2.6e-7 of itself | hisab 3.5.0's `cmat_exp`, which halves to ‖A‖_F ≤ 1: the series is short by 7.5e-21 of e. In the truth gate (2.1.0) |
+| A12 | the bridge's `matrix_exp` | hisab 1.4.0's: A halved until ‖A‖_F ≤ 5.37, then 20 terms of Taylor's series, though its comment says Padé [13/13]. e^5.37 is short by 2.6e-7 of itself | hisab 3.5.0's `cmat_exp`, and 3.6.0's, which halves to ‖A‖_F ≤ 1: the series is short by 7.5e-21 of e. In the truth gate (2.1.0) |
 | A13 | the bridge's `matrix_exp` of a Frobenius norm past 2^52 | hisab 1.4.0 squares back as many times as the norm asks, whatever its rounding leaves; through hisab 3.5.0, e^(−iZt) at t = 1e17, which is unitary, came back with \|u₀₀\|² = 0 | `KANA_ERR_INVALID_PARAMETER`: the rounding of an entry turns e^A's phases by half a radian, and no digit is the input's (2.1.0) |
 
 ## Behaviour
@@ -47,4 +47,4 @@ Names and calling conventions are in the [migration guide](../guides/migration-2
 | B18 | The bridge's matrices | any size | at most 65,536 entries, hisab's cap: 8 qubits. Past it, and for 0 × 0, `KANA_ERR_INVALID_PARAMETER` (2.1.0) |
 | B19 | A hisab value given to the bridge | a value, always there | a handle: 0, what hisab gives for one it refused, is `KANA_ERR_INVALID_PARAMETER` (2.1.0) |
 | B20 | Memory of hisab's values, and of its work | dropped with the value | a value the bridge gives is in the caller's hisab scope; the four operations free their work before they return ([0008](0008-hisab-bridge.md), 2.1.0) |
-| B21 | The bridge's `is_unitary`, `is_hermitian`, `eigenvalues_hermitian` | hisab's | not yet: hisab has none of them (2.1.0) |
+| B21 | The bridge's `is_unitary`, `is_hermitian`, `eigenvalues_hermitian` | hisab's | not yet: hisab has none of them, 3.6.0 included (2.1.1) |

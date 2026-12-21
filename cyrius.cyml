@@ -58,10 +58,11 @@ modules = ["src/ai.cyr"]
 modules = ["src/bridge.cyr"]
 
 # hisab, for the bridge's suite alone: test, bench and fuzz compiles. The core stands on the stdlib only. Pinned at the
-# release tag; hisab's own tree, in work, is not read. When the pin moves: `cyrius deps`, then `scripts/gates.sh`.
+# release tag; hisab's own tree, in work, is not read. When the pin moves: delete cyrius.lock, which would keep the old
+# tag's commit beside the new one's, then `cyrius deps`, then `scripts/gates.sh`.
 [deps.hisab]
 git = "https://github.com/MacCracken/hisab.git"
-tag = "3.5.0"
+tag = "3.6.0"
 modules = ["dist/hisab.cyr"]
 scope = "test"
 
